@@ -531,6 +531,25 @@ MODEL_REGISTRY: "dict[str, DownloadSpec]" = {
     ),
 }
 
+# Finds objects by text (sammie/text_search.py). Fixed revision, so the files cannot change
+GROUNDING_DINO_FILES = []
+for _name, _file_md5 in {
+    "config.json": "9009c57787416b4d63885f933097ae04",
+    "preprocessor_config.json": "65d0dd40d7baa90f75662b64c7b4cf4b",
+    "tokenizer.json": "653b717dc3bce8f7eaf587008bf1f150",
+    "tokenizer_config.json": "b071685a354889b17a760784f07ecc45",
+    "special_tokens_map.json": "29ba428df177361130afa82cf0883098",
+    "vocab.txt": "64800d5d8528ce344256daf115d4965e",
+    "model.safetensors": "ec9209b38f372abe698b516d752cfda1",
+}.items():
+    MODEL_REGISTRY[f"grounding_dino/{_name}"] = DownloadSpec(
+        url="https://huggingface.co/IDEA-Research/grounding-dino-base/resolve/"
+            f"12bdfa3120f3e7ec7b434d90674b3396eccf88eb/{_name}",
+        md5=_file_md5,
+        dest_dir="checkpoints/grounding_dino",
+    )
+    GROUNDING_DINO_FILES.append(f"grounding_dino/{_name}")
+
 # ---------------------------------------------------------------------------
 # CLI entrypoint  —  python model_downloader.py [KEY …]
 # ---------------------------------------------------------------------------

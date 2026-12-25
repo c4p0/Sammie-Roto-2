@@ -10,6 +10,7 @@ checkpoints/matanyone2.pth
 checkpoints/sam2.1_hiera_base_plus.pt
 checkpoints/sam2.1_hiera_large.pt
 checkpoints/sam2.1_anime_v1.pt
+checkpoints/grounding_dino/
 checkpoints/efficienttam_s_512x512.pt
 checkpoints/minimax/transformer/diffusion_pytorch_model.safetensors
 checkpoints/minimax/vae/diffusion_pytorch_model.safetensors

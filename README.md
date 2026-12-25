@@ -46,6 +46,14 @@ Sammie-Roto 2 is free and open source, but runs models produced by several exter
 - Execute the following command in the terminal: `bash install.sh` then follow the prompt.
 - To launch the program, execute `bash run_sammie.sh` in the terminal or find the shortcut in the applications menu.
 
+### Find objects by text (optional)
+Answer yes to text search in the installer. To add it later, run the installer again and choose Reinstall/Repair. It is not available with the AMD ROCm backend.
+
+**Find by Text** finds objects in the current frame from a short description, such as "person, red car", and adds the ones you choose. It uses [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO), which is downloaded the first time (0.9 GB).
+
+### Run without the interface (optional)
+`python -m sammie.headless job.json` runs one clip from start to finish: it loads a video or project, selects the objects by text (or uses the points saved in the project), tracks, mattes, and exports a PNG sequence. It does not touch the session of the application. The job is described at the start of [sammie/headless.py](sammie/headless.py).
+
 ### Uninstall
 If you want to remove the application, simply delete the Sammie-Roto folder. Shortcuts on your desktop or elsewhere can also be deleted.
 
@@ -67,6 +75,7 @@ If you want to remove the application, simply delete the Sammie-Roto folder. Sho
 
 ### Acknowledgements
 * [SAM 2](https://github.com/facebookresearch/sam2)
+* [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO)
 * [EfficientTAM](https://github.com/yformer/EfficientTAM)
 * [MatAnyone](https://github.com/pq-yang/MatAnyone) & [MatAnyone2](https://github.com/pq-yang/MatAnyone2)
 * [Wan2GP](https://github.com/deepbeepmeep/Wan2GP) (for optimized MatAnyone code)

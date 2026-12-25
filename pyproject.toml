@@ -22,6 +22,8 @@ cpu   = ["torch==2.11.0", "torchvision==0.26.0"]
 cu126 = ["torch==2.11.0", "torchvision==0.26.0"]
 cu130 = ["torch==2.11.0", "torchvision==0.26.0"]
 xpu   = ["torch==2.11.0", "torchvision==0.26.0", "triton-xpu==3.7.0"]
+# Optional: find objects by text (combine with one of the backends above)
+textsearch = ["transformers>=5.1,<6"]
 
 [tool.uv]
 package = false

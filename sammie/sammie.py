@@ -15,12 +15,12 @@ from PySide6.QtGui import QPixmap, QImage
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QProgressDialog, QApplication, QMessageBox
 from sam2.build_sam import build_sam2_video_predictor
-from sammie import core
+from sammie import core, text_search
 from sammie.smooth import run_smoothing_model, prepare_smoothing_model
 from sammie.duplicate_frame_handler import replace_similar_matte_frames, restore_backup_mattes
 from sammie.settings_manager import get_settings_manager
 from sammie.gui_widgets import show_message_dialog
-from sammie.model_downloader import ensure_models
+from sammie.model_downloader import ensure_models, GROUNDING_DINO_FILES
 
 smoothing_model = None  # global variable needed to avoid complexity of passing the model around
 
@@ -37,6 +37,21 @@ class SamManager(core.CallbackMixin):
         self.inference_state = None
         self.propagated = False  # whether we have propagated the masks
         self.deduplicated = False  # whether we have deduplicated the masks
+
+    def ensure_text_search_available(self, parent_window=None):
+        """Check that find_by_text() can run, downloading the detector if it is missing"""
+        if not text_search.is_installed():
+            show_message_dialog(parent_window, title="Not Installed", message=text_search.INSTALL_HINT, type="warning")
+            return False
+        return ensure_models(GROUNDING_DINO_FILES, parent=parent_window)
+
+    def find_by_text(self, frame_number, image, text, unused_object_id, **kwargs):
+        """Find objects in a frame from a description, without changing any tracking data.
+        See text_search.find_with_grounding_dino() for the result."""
+        return text_search.find_with_grounding_dino(
+            image, text, core.DeviceManager.get_device(),
+            mask_from_box=lambda box: self._preview_prompts(frame_number, unused_object_id, None, None, box),
+            **kwargs)
 
     def load_segmentation_model(self, model=None, parent_window=None):
         if model is None:
@@ -224,7 +239,7 @@ class SamManager(core.CallbackMixin):
         else:
             mask_inputs.pop(frame_number, None)
 
-    def segment_image(self, frame_number, object_id, input_points, input_labels):
+    def segment_image(self, frame_number, object_id, input_points, input_labels, input_box=None):
         extension = core.get_frame_extension()
         frame_filename = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
         if os.path.exists(frame_filename):
@@ -238,6 +253,7 @@ class SamManager(core.CallbackMixin):
                 points=input_points,
                 labels=input_labels,
                 clear_old_points=True,
+                box=input_box,
             )
             # Save the segmentation mask for the object we actually edited.
             for i, out_obj_id in enumerate(out_obj_ids):
@@ -254,6 +270,16 @@ class SamManager(core.CallbackMixin):
 
     def preview_point(self, frame_number, object_id, all_points, preview_x, preview_y, is_positive):
         """Run a preview using the video predictor, then revert the state."""
+        existing = [p for p in all_points
+                    if p['frame'] == frame_number and p['object_id'] == object_id]
+
+        # Build preview point set
+        preview_points = np.array([[p['x'], p['y']] for p in existing] + [[preview_x, preview_y]], dtype=np.float32)
+        preview_labels = np.array([1 if p['positive'] else 0 for p in existing] + [1 if is_positive else 0], dtype=np.int32)
+        return self._preview_prompts(frame_number, object_id, preview_points, preview_labels, core.points_box(existing))
+
+    def _preview_prompts(self, frame_number, object_id, points, labels, box):
+        """Mask for these prompts, or None. The state is left as it was."""
         if self.predictor is None or self.inference_state is None:
             return None
 
@@ -262,21 +288,14 @@ class SamManager(core.CallbackMixin):
         try:
             self._clear_frame_if_tracked(object_id, frame_number)
 
-            existing = [p for p in all_points
-                        if p['frame'] == frame_number and p['object_id'] == object_id]
-
-            # Build preview point set
-            preview_points = np.array([[p['x'], p['y']] for p in existing] + [[preview_x, preview_y]], dtype=np.float32)
-            preview_labels = np.array([1 if p['positive'] else 0 for p in existing] + [1 if is_positive else 0], dtype=np.int32)
-
-            # run with preview point
             _, out_obj_ids, out_mask_logits = self.predictor.add_new_points_or_box(
                 inference_state=self.inference_state,
                 frame_idx=frame_number,
                 obj_id=object_id,
-                points=preview_points,
-                labels=preview_labels,
+                points=points,
+                labels=labels,
                 clear_old_points=True,
+                box=box,
             )
 
             # Capture the preview mask
@@ -308,10 +327,8 @@ class SamManager(core.CallbackMixin):
 
             frame_object_ids = {p['object_id'] for p in frame_points}
             for object_id in frame_object_ids:
-                filtered_points = [
-                    (p['x'], p['y'], p['positive'])
-                    for p in frame_points if p['object_id'] == object_id
-                ]
+                object_points = [p for p in frame_points if p['object_id'] == object_id]
+                filtered_points = [(p['x'], p['y'], p['positive']) for p in object_points]
                 out_obj_ids, out_mask_logits = [], []  # guards the save loop below if every add fails
                 for i in range(1, len(filtered_points) + 1):
                     # Replay one click at a time, in the order they were made - matches
@@ -331,7 +348,8 @@ class SamManager(core.CallbackMixin):
                             obj_id=object_id,
                             points=input_points,
                             labels=input_labels,
-                            clear_old_points=True
+                            clear_old_points=True,
+                            box=core.points_box(object_points[:i]),
                         )
                     except Exception as e:
                         print(f"Error during prediction for frame {frame_number}, object {object_id}, point {i}: {e}")
@@ -1071,6 +1089,18 @@ def remove_backup_mattes():
 # Video / image I/O
 # .........................................................................................
 
+def video_frame_to_bgr(frame, stream):
+    """Decoded PyAV frame as a full range BT.709 BGR image, for cv2.imwrite"""
+    frame_rgb = frame.reformat(
+        format="rgb24",
+        src_colorspace=int(stream.codec_context.colorspace),
+        dst_colorspace=1,   # always output BT.709
+        src_color_range=int(stream.codec_context.color_range),  # 1=limited, 2=full
+        dst_color_range=2,  # always output full range for PNG
+    ).to_ndarray()
+    return cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+
+
 def load_video(video_file, parent_window):
     """Load video and save frames as images using multi-threaded writers"""
     if os.path.exists(core.temp_dir):
@@ -1111,8 +1141,7 @@ def load_video(video_file, parent_window):
     # frames may be None for some containers (e.g. MKV), fall back to counting
     core.VideoInfo.total_frames = stream.frames or 0
     total_frames = core.VideoInfo.total_frames
-    core.VideoInfo.color_space = src_cs = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
-    src_range = int(stream.codec_context.color_range)  # 1=limited, 2=full
+    core.VideoInfo.color_space = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
 
     frame_count = 0
     settings_mgr = get_settings_manager()
@@ -1149,16 +1178,7 @@ def load_video(video_file, parent_window):
     try:
         with tqdm(total=total_frames or None) as progress:
             for frame in container.decode(stream):
-                frame_rgb = frame.reformat(
-                    format="rgb24",
-                    src_colorspace=src_cs,
-                    dst_colorspace=1,   # always output BT.709
-                    src_color_range=src_range,
-                    dst_color_range=2,  # always output full range for PNG
-                ).to_ndarray()
-
-                # cv2.imwrite expects BGR
-                frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+                frame_bgr = video_frame_to_bgr(frame, stream)
 
                 frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{frame_format}")
                 save_q.put((frame_filename, frame_bgr))

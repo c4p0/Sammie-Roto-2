@@ -28,6 +28,7 @@ from sammie import matting
 from sammie import removal
 from sammie.export_image_dialog import ImageExportDialog
 from sammie.export_dialog import ExportDialog
+from sammie.text_search_dialog import TextSearchDialog
 from sammie.settings_dialog import SettingsDialog
 from sammie.settings_manager import get_settings_manager, initialize_settings, ApplicationSettings
 
@@ -122,6 +123,9 @@ class SegmentationTab(QWidget):
         # Model Selection group
         self._create_model_selection_group(layout)
         
+        # Find by Text group
+        self._create_text_search_group(layout)
+
         # Clear Points group
         self._create_clear_points_group(layout)
         
@@ -211,6 +215,22 @@ class SegmentationTab(QWidget):
         model_layout_row.addWidget(self.sam_model_btn)
         
         layout.addWidget(model_group)
+
+    def _create_text_search_group(self, layout):
+        """Create the Find by Text group"""
+        text_search_group = QGroupBox("Find by Text")
+        text_search_layout = QHBoxLayout(text_search_group)
+
+        self.text_search_input = QLineEdit()
+        self.text_search_input.setPlaceholderText("person, red car...")
+        self.text_search_btn = QPushButton("Find")
+        self.text_search_btn.setToolTip("Find matching objects in the current frame and choose which ones to add.\nSeparate several descriptions with commas.")
+        self.text_search_input.returnPressed.connect(self.text_search_btn.click)
+
+        text_search_layout.addWidget(self.text_search_input)
+        text_search_layout.addWidget(self.text_search_btn)
+
+        layout.addWidget(text_search_group)
 
     def _create_clear_points_group(self, layout):
         """Create the Clear Points group with all clearing actions"""
@@ -1295,6 +1315,7 @@ class MainWindow(QMainWindow):
             seg_tab.parent_window = self
             # Connect segmentation tab buttons
             seg_tab.sam_model_btn.clicked.connect(self.load_segmentation_model)
+            seg_tab.text_search_btn.clicked.connect(self.find_objects_by_text)
             seg_tab.undo_last_point_btn.clicked.connect(self.undo_last_point)
             seg_tab.clear_frame_btn.clicked.connect(self.clear_frame_points)
             seg_tab.clear_object_btn.clicked.connect(self.clear_object_points)
@@ -2093,10 +2114,10 @@ class MainWindow(QMainWindow):
             self.viewer._preview_pending_pos = (x, y)
             self.viewer._preview_timer.start()
 
-    def _add_point_and_segment(self, frame, object_id, is_positive, x, y, point_type):
+    def _add_point_and_segment(self, frame, object_id, is_positive, x, y, point_type, box=None):
         """Helper method to add point and trigger segmentation"""
         # Add the point (this will trigger point callback but not update image yet)
-        self.point_manager.add_point(frame, object_id, is_positive, x, y)
+        self.point_manager.add_point(frame, object_id, is_positive, x, y, box)
         print(f"Added point: Frame {frame}, Object {object_id}, "
               f"Type: {point_type}, Position: ({x}, {y})")
         
@@ -2104,7 +2125,8 @@ class MainWindow(QMainWindow):
         coordinates, labels = self.point_manager.get_sam2_points(frame, object_id)
         
         # Run segmentation (this will trigger segmentation callback and update image)
-        self.sam_manager.segment_image(frame, object_id, coordinates, labels)  
+        box = self.point_manager.get_box(frame, object_id)
+        self.sam_manager.segment_image(frame, object_id, coordinates, labels, box)
     
     def on_preview_requested(self, x, y, is_positive):
         frame = self.frame_slider.value()
@@ -2140,9 +2162,9 @@ class MainWindow(QMainWindow):
         """Remove last point"""
         removed_point = self.point_manager.remove_last()
         if removed_point:
-            frame, object_id, point_type, x, y = removed_point.values()
-            print(f"Deleted point: Frame {frame}, Object {object_id}, "
-              f"Type: {point_type}, Position: ({x}, {y})")
+            point_type = "positive" if removed_point['positive'] else "negative"
+            print(f"Deleted point: Frame {removed_point['frame']}, Object {removed_point['object_id']}, "
+              f"Type: {point_type}, Position: ({removed_point['x']}, {removed_point['y']})")
         else:
             print("No points to remove")
 
@@ -2247,6 +2269,53 @@ class MainWindow(QMainWindow):
             print("Failed to load segmentation model")
 
         progress.close()
+
+    def find_objects_by_text(self):
+        """Find objects in the current frame from a description and add the chosen ones"""
+        text = self.segmentation_tab.text_search_input.text().strip()
+        if not text or core.VideoInfo.total_frames == 0:
+            return
+
+        # New objects start at the selected ID and skip the ones already in use
+        used = {p['object_id'] for p in self.point_manager.points}
+        spinbox = self.segmentation_tab.object_spinbox
+        ids = list(range(spinbox.value(), spinbox.maximum() + 1)) + list(range(spinbox.minimum(), spinbox.value()))
+        free_ids = [i for i in ids if i not in used]
+        if not free_ids:
+            show_message_dialog(self, title="No Free Objects", message="All object IDs are in use. Clear an object first.", type="warning")
+            return
+
+        frame = self.frame_slider.value()
+        image = core.load_base_frame(frame)
+        if image is None or not self.sam_manager.ensure_text_search_available(parent_window=self):
+            return
+
+        progress = QProgressDialog(f'Looking for "{text}"...', None, 0, 0, self)
+        progress.setWindowTitle("Please Wait")
+        progress.setModal(True)
+        progress.show()
+        QApplication.processEvents()
+        try:
+            detections = self.sam_manager.find_by_text(frame, image, text, unused_object_id=free_ids[0])
+        except Exception as e:
+            print(f"Text search error: {e}")
+            show_message_dialog(self, title="Search Failed", message=f"The search could not be completed:\n\n{e}", type="error")
+            return
+        finally:
+            progress.close()
+            core.DeviceManager.clear_cache()
+
+        if not detections:
+            show_message_dialog(self, title="Nothing Found", message=f'No "{text}" was found in this frame.', type="info")
+            return
+
+        dialog = TextSearchDialog(self, text, image, detections, max_objects=len(free_ids))
+        if dialog.exec() != QDialog.Accepted:
+            return
+        chosen = [detections[i] for i in dialog.selected_indices()]
+        for object_id, detection in zip(free_ids, chosen):
+            x, y = detection["point"]
+            self._add_point_and_segment(frame, object_id, True, x, y, "text search", box=detection["box"])
 
     def track_objects(self):
         """Run object tracking using current points"""

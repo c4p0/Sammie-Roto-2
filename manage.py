@@ -444,8 +444,18 @@ def choose_backend(installed=None):
     key = keys[int(choice) - 1]
     return choose_rocm_backend() if key == "rocm" else key
 
-def sync_env(backend, reinstall=False):
-    """Uses uv sync to update or reinstall the environment."""
+def textsearch_installed():
+    """True if the optional packages for text search are in .venv."""
+    try:
+        return subprocess.call(
+            [get_uv_exe(), "pip", "show", "transformers", "--python", ".venv"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=get_uv_env()) == 0
+    except OSError:
+        return False
+
+def sync_env(backend, reinstall=False, textsearch=None):
+    """Uses uv sync to update or reinstall the environment.
+    textsearch: whether to install text search support, or None to keep it as it is."""
     cmd = [get_uv_exe(), "sync"]
     extra_env = {}
     if backend and backend.startswith("rocm-"):
@@ -455,6 +465,9 @@ def sync_env(backend, reinstall=False):
     cmd += ["--frozen", "--python", PYTHON_VERSION, "--python-preference", "only-managed"]
     if backend:
         cmd.extend(["--extra", backend])
+    # uv sync removes extras that are not listed. rocm/ is a separate project without this one.
+    if not (backend or "").startswith("rocm-") and (textsearch_installed() if textsearch is None else textsearch):
+        cmd.extend(["--extra", "textsearch"])
 
     label = backend_label(backend) if backend else "Default/MPS"
     if reinstall:
@@ -644,12 +657,18 @@ def setup(reinstall=False):
     #    a wrong earlier choice can be corrected.
     backend = choose_backend(get_installed_backend() if reinstall else None)
 
-    # 2. Model download -- fresh install only
+    # 2. Optional text search support (not available in the separate ROCm project)
+    textsearch = False
+    if not backend.startswith("rocm-"):
+        textsearch = ask_yes_no(
+            "\nInstall support for finding objects by text?", default=reinstall and textsearch_installed())
+
+    # 3. Model download -- fresh install only
     download_models_now = False
     if not reinstall:
         print("\nModel download:")
         print("1) Download models as needed (default -- models download the first time they are used)")
-        print("2) Download all models now (~10GB)")
+        print("2) Download all models now (~11GB)")
         download_models_now = ask("> [1] ", "1", ["1", "2"]) == "2"
 
     # -- Execute ------------------------------------------------------------
@@ -659,7 +678,7 @@ def setup(reinstall=False):
 
     run_command([get_uv_exe(), "python", "install", "--no-bin", PYTHON_VERSION])
 
-    sync_env(backend, reinstall=reinstall)
+    sync_env(backend, reinstall=reinstall, textsearch=textsearch)
 
     create_shortcuts()
 

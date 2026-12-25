@@ -18,6 +18,16 @@ backup_dir = os.path.join(temp_dir, "masks_backup")
 matting_dir = os.path.join(temp_dir, "matting")
 removal_dir = os.path.join(temp_dir, "removal")
 
+def set_temp_dir(path):
+    """Use another folder for the session. Call it before importing the modules that use these paths."""
+    global temp_dir, frames_dir, mask_dir, backup_dir, matting_dir, removal_dir
+    temp_dir = path
+    frames_dir = os.path.join(temp_dir, "frames")
+    mask_dir = os.path.join(temp_dir, "masks")
+    backup_dir = os.path.join(temp_dir, "masks_backup")
+    matting_dir = os.path.join(temp_dir, "matting")
+    removal_dir = os.path.join(temp_dir, "removal")
+
 def imwrite(path, image, params=None):
     """cv2.imwrite that fails loudly.
 
@@ -189,10 +199,20 @@ class CallbackMixin:
                 print(f"Callback error: {e}")
 
 
+def points_box(points):
+    """The most recent box among the points of one object on one frame, or None"""
+    box = None
+    for point in points:
+        box = point.get('box') or box
+    return box
+
+
 class PointManager(CallbackMixin):
     def __init__(self):
         super().__init__()
-        self.points = []  # List of dicts: {'frame': int, 'object_id': int, 'positive': bool, 'x': int, 'y': int}
+        # List of dicts: {'frame': int, 'object_id': int, 'positive': bool, 'x': int, 'y': int}
+        # A point that came from a text search also has 'box': [x0, y0, x1, y1]
+        self.points = []
 
     def _notify(self, action, **kwargs):
         """Notify callbacks of changes (overrides CallbackMixin to keep this class's distinct log prefix)"""
@@ -202,9 +222,11 @@ class PointManager(CallbackMixin):
             except Exception as e:
                 print(f"Point callback error: {e}")
 
-    def add_point(self, frame, object_id, positive, x, y):
-        """Add a point"""
+    def add_point(self, frame, object_id, positive, x, y, box=None):
+        """Add a point, optionally with a box around the object"""
         point = {'frame': frame, 'object_id': object_id, 'positive': positive, 'x': x, 'y': y}
+        if box is not None:
+            point['box'] = list(box)
         self.points.append(point)
         self._notify('add', point=point)
         settings_mgr = get_settings_manager()
@@ -304,6 +326,10 @@ class PointManager(CallbackMixin):
         coordinates = [[p['x'], p['y']] for p in frame_points]
         labels = [1 if p['positive'] else 0 for p in frame_points]
         return coordinates, labels
+
+    def get_box(self, frame, object_id):
+        """Get the box of an object on a frame, or None"""
+        return points_box(p for p in self.points if p['frame'] == frame and p['object_id'] == object_id)
 
     def get_points_for_frame(self, frame):
         """Get all points for a frame"""
