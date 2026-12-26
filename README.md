@@ -54,6 +54,8 @@ Answer yes to text search in the installer. To add it later, run the installer a
 ### Run without the interface (optional)
 `python -m sammie.headless job.json` runs one clip from start to finish: it loads a video or project, selects the objects by text (or uses the points saved in the project), tracks, mattes, and exports a PNG sequence. It does not touch the session of the application. The job is described at the start of [sammie/headless.py](sammie/headless.py).
 
+`python -m sammie.select_points job.json` opens the interface to add the points of several clips, one after another, so that other programs can use them. It has its own session too. See the start of [sammie/select_points.py](sammie/select_points.py).
+
 ### Uninstall
 If you want to remove the application, simply delete the Sammie-Roto folder. Shortcuts on your desktop or elsewhere can also be deleted.
 

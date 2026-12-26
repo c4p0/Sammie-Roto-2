@@ -16,10 +16,13 @@ The job is a JSON file:
                       exr        16-bit float EXR in exr/, with all objects together in RGB and
                                  a layer for each one, Object_0.Y, Object_1.Y...
     selection     What to select when the input has no saved points (null if it always has them):
-                      text       "person, red car"
+                      text       "person, red car". Or a list of texts: each one is only searched if the
+                                 selection with the previous ones was not clear.
                       objects    "all", "largest", or a number for that many of the best matches
                       expected   How many objects there should be, or null for any number
                       threshold  Minimum score, 0 to 1
+    points        Points to use instead of the saved ones or the text, as in the "points" of a
+                  result: {"frame", "object_id", "positive", "x", "y", "box" (optional)}
     settings      Session settings to change, such as {"sam_model": "Large", "grow": 18}.
     preview_path  Optional .jpg that shows the selection.
     detect_only   true to only make the selection and its preview, which takes seconds.
@@ -27,7 +30,8 @@ The job is a JSON file:
 With --check the job is only checked, which is instant, and the status is complete or error.
 
 Standard output only has JSON messages, one per line: "progress" ones, and a last "result" with
-a status. The usual text output goes to standard error. Status and exit code:
+a status. The usual text output goes to standard error. When a text was searched, the "points" of
+the result are the ones that were found, also if they need a review. Status and exit code:
 
     complete   0
     error      1
@@ -183,8 +187,7 @@ def check_job(job):
     if not isinstance(job, dict):
         raise JobError("The job must be a JSON object")
     unknown = set(job) - {"input", "session_dir", "output_dir", "output_name", "outputs", "selection",
-                          "settings",
-                          "preview_path", "detect_only"}
+                          "points", "settings", "preview_path", "detect_only"}
     if unknown:
         raise JobError(f"Unknown keys in the job: {', '.join(sorted(unknown))}")
 
@@ -213,8 +216,9 @@ def check_job(job):
     if selection is not None:
         if not isinstance(selection, dict) or set(selection) - {"text", "objects", "expected", "threshold"}:
             raise JobError("selection can only have text, objects, expected and threshold")
-        if not isinstance(selection.get("text"), str) or not selection["text"].strip(" .,"):
-            raise JobError("selection needs a text")
+        texts = selection_texts(selection)
+        if not texts or not all(isinstance(text, str) and text.strip(" .,") for text in texts):
+            raise JobError("selection needs a text, or a list of them")
         objects = selection.get("objects", "all")
         if objects not in ("all", "largest") and not (_is(objects, int) and 1 <= objects <= MAX_OBJECTS):
             raise JobError(f"selection.objects must be all, largest or a number from 1 to {MAX_OBJECTS}")
@@ -225,7 +229,14 @@ def check_job(job):
         if not (_is(threshold, NUMBER) and 0 < threshold < 1):
             raise JobError("selection.threshold must be between 0 and 1")
 
-    settings = job.get("settings") or {}
+    if job.get("points") is not None:
+        check_points(job["points"])
+
+    check_settings(job.get("settings") or {})
+
+
+def check_settings(settings):
+    """Raise JobError if a setting does not exist or its value is not valid."""
     if not isinstance(settings, dict):
         raise JobError("settings must be a JSON object")
     for key, value in settings.items():
@@ -238,6 +249,26 @@ def check_job(job):
             valid = _is(value, rule[0]) and rule[1] <= value <= rule[2]
         if not valid:
             raise JobError(f"Invalid value for {key}: {value!r}")
+
+
+def selection_texts(selection):
+    text = selection.get("text")
+    return text if isinstance(text, list) else [text]
+
+
+def check_points(points):
+    """Raise JobError if a list of points is not valid."""
+    if not isinstance(points, list) or not points:
+        raise JobError("points must be a list with at least one point")
+    for p in points:
+        if not isinstance(p, dict) or set(p) - {"box"} != {"frame", "object_id", "positive", "x", "y"}:
+            raise JobError("Each point needs frame, object_id, positive, x and y, and it can have a box")
+        box = p.get("box", [0, 0, 0, 0])
+        if not (_is(p["frame"], int) and p["frame"] >= 0 and _is(p["object_id"], int)
+                and 0 <= p["object_id"] < MAX_OBJECTS and isinstance(p["positive"], bool)
+                and all(_is(p[key], NUMBER) for key in "xy")
+                and isinstance(box, list) and len(box) == 4 and all(_is(value, NUMBER) for value in box)):
+            raise JobError(f"Invalid point: {p}")
 
 
 def sample_frames(first, last, count=SAMPLED_FRAMES):
@@ -326,6 +357,9 @@ class Job:
 
     def detect_only(self):
         _stage("loading")
+        if self.job.get("points"):
+            self.detect_job_points()
+            return
         if self.is_project:
             first, points = self.extract_project_sample()
         else:
@@ -338,8 +372,35 @@ class Job:
             return
         if self.is_project:
             frames = first
+        self.check_selection()
         self.load_segmentation()
         self.select(frames)
+
+    def detect_job_points(self):
+        """Preview the points of the job on the first frame that has them."""
+        points = self.job["points"]
+        first = min(p["frame"] for p in points)
+        if self.is_project:
+            self.extract_project_sample([first])
+        else:
+            self.extract_video_sample([first])
+            width, height = self.video_size
+            self.result.update(total_frames=self.video_frames, width=width, height=height)
+        self.use_points(points)
+        self.load_segmentation()
+        self.core.VideoInfo.total_frames = 1  # only that frame was extracted
+        self.sam.initialize_predictor()
+        self.sam.replay_points([{**p, "frame": 0} for p in points if p["frame"] == first])
+        self.preview_points(first, points)
+
+    def use_points(self, points):
+        self.points.points = list(points)
+        self.result["source"] = "points"
+        self.result["objects"] = [{"id": i} for i in sorted({p["object_id"] for p in points})]
+
+    def check_selection(self):
+        if self.selection is None:
+            raise NeedsReview("The input has no saved points and the job has no text to search for")
 
     def render(self):
         _stage("loading")
@@ -374,14 +435,18 @@ class Job:
         self.settings.save_session_settings()
         self.result.update(total_frames=total, width=core.VideoInfo.width, height=core.VideoInfo.height)
 
+        points = self.job.get("points") or self.points.points
+        if points:
+            if max(p["frame"] for p in points) >= total:
+                raise JobError(f"There are points after the last frame ({total - 1})")
+            self.use_points(points)
+        else:
+            self.check_selection()
         self.load_segmentation()
         self.sam.initialize_predictor()
         start, end, _ = core.get_frame_range()
         select_frame = None
-        if self.points.points:
-            self.result["source"] = "points"
-            self.result["objects"] = [{"id": i} for i in sorted({p["object_id"] for p in self.points.points})]
-        else:
+        if not points:
             select_frame = self.select([(n, n) for n in sample_frames(start, end)], initialized=True)
         self.track(select_frame, start, end)
         if self.points_from_project():
@@ -406,35 +471,44 @@ class Job:
         Search the frames, a list of (frame number in the session, frame number in the clip),
         and add the points of the chosen one. Returns its number in the clip.
         """
-        if self.selection is None:
-            raise NeedsReview("The input has no saved points and the job has no text to search for")
         self.sam.ensure_text_search_available(self.window)
         _stage("selecting")
         core = self.core
         if not initialized:
             self.sam.initialize_predictor()
 
-        found_per_frame, images = [], []
-        for i, (number, clip_frame) in enumerate(frames):
-            _check_cancelled()
-            image = core.load_base_frame(number)
+        self.result["source"] = "text"
+        images = [core.load_base_frame(number) for number, _ in frames]
+        for (_, clip_frame), image in zip(frames, images):
             if image is None:
                 raise JobError(f"Frame {clip_frame} is missing")
-            found = self.sam.find_by_text(number, image, self.selection["text"], unused_object_id=0,
-                                          threshold=self.selection.get("threshold", 0.35))
-            found_per_frame.append((clip_frame, found))
-            images.append(image)
-            _Progress().setValue((i + 1) * 100 // len(frames))
+        texts = selection_texts(self.selection)
+        unclear = []  # (frame, detections) with most objects for each text that did not work, and why
+        for t, text in enumerate(texts):
+            found_per_frame = []
+            for i, (number, clip_frame) in enumerate(frames):
+                _check_cancelled()
+                found = self.sam.find_by_text(number, images[i], text, unused_object_id=0,
+                                              threshold=self.selection.get("threshold", 0.35))
+                found_per_frame.append((clip_frame, found))
+                _Progress().setValue((t * len(frames) + i + 1) * 100 // (len(frames) * len(texts)))
+            try:
+                index, warnings = choose_frame(found_per_frame, self.selection.get("expected"))
+            except NeedsReview as e:
+                best = max(range(len(frames)), key=lambda i: len(found_per_frame[i][1]))
+                unclear.append((best, found_per_frame[best][1], f"{text}: {e}" if len(texts) > 1 else str(e)))
+            else:
+                self.result["text"] = text
+                break
         core.DeviceManager.clear_cache()
-
-        self.result["source"] = "text"
-        try:
-            index, warnings = choose_frame(found_per_frame, self.selection.get("expected"))
-        except NeedsReview:
+        if len(unclear) == len(texts):
             # Show the frame with most objects, to help to see what happened
-            index = max(range(len(frames)), key=lambda i: len(found_per_frame[i][1]))
-            self.write_preview(images[index], [d["mask"] for d in found_per_frame[index][1]])
-            raise
+            best, found, _ = max(unclear, key=lambda item: len(item[1]))
+            self.write_preview(images[best], [d["mask"] for d in found])
+            self.result["points"] = [
+                {"frame": frames[best][1], "object_id": i, "positive": True, "x": d["point"][0],
+                 "y": d["point"][1], "box": list(d["box"])} for i, d in enumerate(found[:MAX_OBJECTS])]
+            raise NeedsReview(". ".join(reason for _, _, reason in unclear))
         frame, found = found_per_frame[index]
         chosen = choose_objects(found, self.selection.get("objects", "all"))
         self.write_preview(images[index], [d["mask"] for d in chosen])
@@ -445,6 +519,7 @@ class Job:
              "area": round(float(d["mask"].mean()), 4)} for i, d in enumerate(chosen)]
         for object_id, d in enumerate(chosen):
             self.points.add_point(frame, object_id, True, *d["point"], box=d["box"])
+        self.result["points"] = self.points.get_all_points()
         return frame
 
     def track(self, select_frame, start, end):
@@ -571,7 +646,7 @@ class Job:
 
     # ---- Samples for detect_only ----
 
-    def extract_video_sample(self):
+    def extract_video_sample(self, wanted_frames=None):
         """Save some frames of the video as the frames of the session. Returns the list for select()."""
         import av
         core = self.core
@@ -590,7 +665,7 @@ class Job:
                     container.duration / av.time_base if container.duration else 0)
                 self.video_frames = stream.frames or (round(float(duration) * float(rate)) if rate else 0)
                 origin = stream.start_time or 0
-                for target in sample_frames(0, max(0, self.video_frames - 1)):
+                for target in wanted_frames or sample_frames(0, max(0, self.video_frames - 1)):
                     _check_cancelled()
                     wanted = origin
                     if target:
@@ -612,10 +687,10 @@ class Job:
             raise JobError("The input has no frames")
         return frames
 
-    def extract_project_sample(self):
+    def extract_project_sample(self, wanted_frames=None):
         """
         Extract only what is needed from a project. Returns (first frame with points, points)
-        if it has points, or (the list for select(), []) if not.
+        if it has points, or (the list for select(), []) if not or for the wanted frames.
         """
         core = self.core
         os.makedirs(core.frames_dir)
@@ -637,13 +712,15 @@ class Job:
                 images = sorted(name for name in names if name.startswith("frames/") and not name.endswith("/"))
                 if not images:
                     raise JobError("The project has no frames")
-                points = json.loads(archive.read(names["points.json"])) if "points.json" in names else []
+                points = [] if wanted_frames or "points.json" not in names else json.loads(
+                    archive.read(names["points.json"]))
                 core.VideoInfo.total_frames = len(images)
                 start, end, _ = core.get_frame_range()
                 self.result.update(total_frames=len(images),
                                    width=self.settings.get_session_setting("video_width"),
                                    height=self.settings.get_session_setting("video_height"))
-                wanted = [min(p["frame"] for p in points)] if points else sample_frames(start, end)
+                wanted = wanted_frames or (
+                    [min(p["frame"] for p in points)] if points else sample_frames(start, end))
                 frames = []
                 for frame in wanted:
                     name = images[frame]
@@ -728,9 +805,9 @@ def check_only(job):
     try:
         check_job(job)
         # A project may have its own points and not need this
-        if not job["input"].lower().endswith(".sammie"):
+        if not job["input"].lower().endswith(".sammie") and not job.get("points"):
             if job.get("selection") is None:
-                raise JobError("A video needs a selection")
+                raise JobError("A video needs a selection or points")
             if importlib.util.find_spec("transformers") is None:
                 raise JobError("Text search is not installed. Run the installer again, choose "
                                "Reinstall/Repair and answer yes to text search.")
