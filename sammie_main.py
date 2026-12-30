@@ -1648,6 +1648,13 @@ class MainWindow(QMainWindow):
             btn.setToolTip(tooltip)
             btn.clicked.connect(handler)
             controls_layout.addWidget(btn)
+
+        # In/Out around the current shot, only for videos with cuts
+        self.shot_btn = QPushButton("Shot")
+        self.shot_btn.setToolTip("Set the In and Out Points to the shot of the current frame, between two cuts")
+        self.shot_btn.clicked.connect(self.set_markers_to_shot)
+        controls_layout.addWidget(self.shot_btn)
+        self._set_cuts([])
         
         controls_layout.addStretch()
         
@@ -2298,6 +2305,8 @@ class MainWindow(QMainWindow):
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
+            if not self._confirm_tracking_across_cuts():
+                return
             self._invalidate_deduplication()  # tracking rewrites the masks
             with self._tracking_errors():
                 self.sam_manager.replay_points(self.point_manager.get_all_points())
@@ -2316,6 +2325,8 @@ class MainWindow(QMainWindow):
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
+            if not self._confirm_tracking_across_cuts(start=self.frame_slider.value()):
+                return
             self._invalidate_deduplication()  # tracking rewrites the masks
             with self._tracking_errors():
                 self.sam_manager.replay_points(self.point_manager.get_all_points())
@@ -2334,6 +2345,8 @@ class MainWindow(QMainWindow):
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
+            if not self._confirm_tracking_across_cuts(end=self.frame_slider.value()):
+                return
             self._invalidate_deduplication()  # tracking rewrites the masks
             with self._tracking_errors():
                 self.sam_manager.replay_points(self.point_manager.get_all_points())
@@ -2740,6 +2753,81 @@ class MainWindow(QMainWindow):
         self.settings_mgr.set_session_setting("out_point", None)
         self.settings_mgr.save_session_settings()
 
+    def _set_cuts(self, cuts):
+        """cuts: first frame of each shot, except the first shot"""
+        self.cuts = cuts
+        self._track_across_cuts = False  # whether the user chose it for this video
+        self.frame_slider.set_cuts(cuts)
+        self.shot_btn.setVisible(bool(cuts))
+        if cuts:
+            print(f"The video has {len(cuts) + 1} shots. They start on frames {[0] + cuts}")
+
+    def _load_cuts(self):
+        """Show the cuts that were found when the video was loaded"""
+        cuts = self.settings_mgr.get_session_setting("scene_cuts", None) or []
+        self._set_cuts([c for c in cuts if isinstance(c, int) and 0 < c <= self.frame_slider.maximum()])
+
+    def _shot_of(self, frame):
+        """(first, last) frame of the shot that contains a frame"""
+        first = max((c for c in self.cuts if c <= frame), default=0)
+        last = min((c - 1 for c in self.cuts if c > frame), default=self.frame_slider.maximum())
+        return first, last
+
+    def _set_markers(self, first, last):
+        self.frame_slider.set_in_point(first)
+        self.frame_slider.set_out_point(last)
+        self.settings_mgr.set_session_setting("in_point", first)
+        self.settings_mgr.set_session_setting("out_point", last)
+        self.settings_mgr.save_session_settings()
+
+    def set_markers_to_shot(self):
+        """Set the in and out markers to the shot of the current frame"""
+        if self.cuts:
+            first, last = self._shot_of(self.frame_slider.value())
+            self._set_markers(first, last)
+            print(f"In and out points set to the shot from frame {first} to {last}")
+
+    def _confirm_tracking_across_cuts(self, start=None, end=None):
+        """Ask what to do if the frames to track have cuts. Returns False to cancel.
+        The range goes from the in point to the out point by default."""
+        in_point, out_point = self.frame_slider.get_in_point(), self.frame_slider.get_out_point()
+        in_point = 0 if in_point is None else in_point
+        out_point = self.frame_slider.maximum() if out_point is None else out_point
+        from_current_frame = start is not None or end is not None
+        start = in_point if start is None else start
+        end = out_point if end is None else end
+        cuts = [c for c in self.cuts if start < c <= end]
+        if not cuts or self._track_across_cuts:
+            return True
+
+        # The current shot. To track everything, the one with the points if they are in another
+        first, last = self._shot_of(self.frame_slider.value())
+        frames = [p['frame'] for p in self.point_manager.points if start <= p['frame'] <= end]
+        if not from_current_frame and frames and not any(first <= f <= last for f in frames):
+            first, last = self._shot_of(min(frames))
+        first, last = max(first, in_point), min(last, out_point)
+
+        msg_box = QMessageBox(self)
+        msg_box.setIcon(QMessageBox.Question)
+        msg_box.setWindowTitle("The Video Has Cuts")
+        msg_box.setText(f"There {'is 1 cut' if len(cuts) == 1 else f'are {len(cuts)} cuts'} in the frames to track.")
+        msg_box.setInformativeText("Tracking may fail after a cut, because the image changes completely.\n\n"
+                                   f"Track only the shot from frame {first} to {last}? "
+                                   "It becomes the in and out points.")
+        shot_button = msg_box.addButton("Track Shot", QMessageBox.AcceptRole)
+        all_button = msg_box.addButton("Track All", QMessageBox.DestructiveRole)
+        msg_box.addButton(QMessageBox.Cancel)
+        msg_box.setDefaultButton(shot_button)
+        msg_box.exec()
+
+        if msg_box.clickedButton() == shot_button:
+            self._set_markers(first, last)
+        elif msg_box.clickedButton() == all_button:
+            self._track_across_cuts = True
+        else:
+            return False
+        return True
+
     def goto_first_frame(self):
         """Go to the first frame"""
         self.frame_slider.setValue(0)
@@ -2854,6 +2942,7 @@ class MainWindow(QMainWindow):
         self._create_shortcut("Space", self.toggle_play_pause, "Play/Pause")
         self._create_shortcut("[", self.set_in_marker, "Set In Marker")
         self._create_shortcut("]", self.set_out_marker, "Set Out Marker")
+        self._create_shortcut("S", self.set_markers_to_shot, "Set In/Out Markers to the Current Shot")
         self._create_shortcut("Ctrl+Shift+X", self.clear_markers, "Clear In/Out Markers")
         
         # Point operations
@@ -2972,6 +3061,7 @@ class MainWindow(QMainWindow):
         self.sidebar.load_values_from_settings()
         self.sidebar.tab_widget.setCurrentIndex(0)
         self.clear_markers()
+        self._set_cuts([])
         self._update_dynamic_widgets()
 
     def load_file(self, file_path):
@@ -3014,6 +3104,7 @@ class MainWindow(QMainWindow):
                 
                 # Update frame slider range
                 self.frame_slider.setRange(0, framecount-1)
+                self._load_cuts()
                 
                 # Load and display the first frame - reset zoom for new video
                 current_frame = 0
@@ -3050,6 +3141,7 @@ class MainWindow(QMainWindow):
             self.sidebar.segmentation_tab.sam_model_btn.setEnabled(True)
             # Update frame slider range
             self.frame_slider.setRange(0, framecount-1)
+            self._load_cuts()
             # Points of the session. Always set them, so none are left over from the
             # previous session when a project without points is loaded.
             self.point_manager.points = (self.settings_mgr.load_points() if session_loaded else None) or []

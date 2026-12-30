@@ -95,6 +95,7 @@ class SessionSettings:
     in_point: int = None
     out_point: int = None
     sequence_start_frame: int = 0
+    scene_cuts: list = field(default_factory=list)  # first frame of each shot, except the first shot
     
     # Current state
     current_frame: int = 0

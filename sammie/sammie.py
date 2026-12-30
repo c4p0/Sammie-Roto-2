@@ -21,6 +21,7 @@ from sammie.duplicate_frame_handler import replace_similar_matte_frames, restore
 from sammie.settings_manager import get_settings_manager
 from sammie.gui_widgets import show_message_dialog
 from sammie.model_downloader import ensure_models
+from sammie.scene_cuts import CutFinder
 
 smoothing_model = None  # global variable needed to avoid complexity of passing the model around
 
@@ -1201,6 +1202,7 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     pixel_aspect = Fraction(stream.sample_aspect_ratio or 1)  # None or 0 if unspecified
 
     frame_count = 0
+    cut_finder = CutFinder()
     settings_mgr = get_settings_manager()
     frame_format = settings_mgr.get_app_setting("frame_format", "png")
 
@@ -1257,6 +1259,7 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
 
                 frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{frame_format}")
                 save_q.put((frame_filename, frame_bgr))
+                cut_finder.add(frame_bgr)
                 frame_count += 1
                 progress.update(1)
 
@@ -1318,6 +1321,7 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     core.VideoInfo.color_space = src_cs
     core.VideoInfo.pixel_aspect = str(pixel_aspect)
     settings_mgr.set_session_setting("sequence_start_frame", 0)  # not an image sequence
+    settings_mgr.set_session_setting("scene_cuts", cut_finder.cuts())
     return frame_count
 
 def detect_image_sequence(image_path):
@@ -1547,6 +1551,7 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
         show_message_dialog(parent_window, title="Error", message=message, type="critical")
         return 0
 
+    cut_finder = CutFinder()
     for frame_count, source_path in enumerate(files_to_load):
         image = read_image(source_path)
         # Every frame number must exist and share one size: the models and the
@@ -1558,6 +1563,7 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
                 f"Image size differs from the first image of the sequence: {source_path} "
                 f"({image.shape[1]}x{image.shape[0]} instead of {first_image.shape[1]}x{first_image.shape[0]})")
 
+        cut_finder.add(image)
         source_ext = os.path.splitext(source_path)[1].lower()
         if source_ext in ['.png', '.jpg', '.jpeg']:
             output_ext = 'jpg' if source_ext == '.jpeg' else source_ext.lstrip('.')
@@ -1584,6 +1590,7 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
     core.VideoInfo.total_frames = len(files_to_load)
 
     # Remember the source numbering so sequence exports can start from the same frame number
+    settings_mgr.set_session_setting("scene_cuts", cut_finder.cuts())
     settings_mgr.set_session_setting("sequence_start_frame", get_sequence_start_frame(files_to_load))
 
     # For an actual multi-file sequence, store a "clean" path (frame number stripped)

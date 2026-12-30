@@ -1134,14 +1134,18 @@ class FrameSlider(QSlider):
     
     Features:
     - Triangular markers for in/out points
+    - Blue ticks on the cuts of the video
     - Highlighted range between in/out points
     - Gray/unhighlighted areas outside the range
     """
     
+    CUT_COLOR = QColor(0, 150, 255)
+
     def __init__(self, orientation=Qt.Horizontal, parent=None):
         super().__init__(orientation, parent)
         self._in_point = None
         self._out_point = None
+        self._cuts = []
         
         # Colors for the range highlight
         self._highlight_color = None  # Will use palette highlight color
@@ -1177,6 +1181,11 @@ class FrameSlider(QSlider):
         self._out_point = None
         self.update()
     
+    def set_cuts(self, frames):
+        """Mark the first frame of each shot"""
+        self._cuts = list(frames)
+        self.update()
+
     def _frame_to_pixel(self, frame):
         """Convert a frame number to pixel position in the groove"""
         if self.maximum() == self.minimum():
@@ -1246,6 +1255,9 @@ class FrameSlider(QSlider):
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing)
             
+            for frame in self._cuts:
+                painter.fillRect(QRect(self._frame_to_pixel(frame), 0, 2, 5), self.CUT_COLOR)
+
             if self._in_point is not None:
                 try:
                     self._draw_marker(painter, self._in_point, is_in_point=True)
