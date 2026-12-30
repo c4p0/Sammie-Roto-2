@@ -1,6 +1,7 @@
 # sammie/settings_manager.py
 import json
 import os
+import time
 import shutil
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, asdict, field
@@ -51,9 +52,8 @@ class ApplicationSettings:
     # Object Removal Processing defaults
     default_removal_method: str = "MiniMax-Remover"
     default_inpaint_grow: int = 5
-    default_minimax_steps: int = 6
+    default_removal_crop: bool = True
     default_minimax_resolution: int = 480
-    default_minimax_vae_tiling: bool = False
     default_propainterx_resolution: int = 480
     
     # Playback
@@ -91,6 +91,7 @@ class SessionSettings:
     video_fps: float = 0.0
     total_frames: int = 0
     color_space: int = 1    # 1=BT.709, 5=BT.601 etc.
+    pixel_aspect: str = "1"  # width / height of a pixel as a fraction, e.g. "64/45"
     in_point: int = None
     out_point: int = None
     sequence_start_frame: int = 0
@@ -127,9 +128,8 @@ class SessionSettings:
     # Object removal parameters
     removal_method: str = "MiniMax-Remover"
     inpaint_grow: int = 0
-    minimax_steps: int = 6
+    removal_crop: bool = True
     minimax_resolution: int = 480
-    minimax_vae_tiling: bool = False
     propainterx_resolution: int = 480
     
     # Selected objects
@@ -147,6 +147,37 @@ class SessionSettings:
     # Session metadata
     created_timestamp: str = ""
     modified_timestamp: str = ""
+
+
+def _write_json_atomic(path: str, data: Any) -> None:
+    """
+    Write JSON to a temporary file next to `path`, then swap it in. A crash, a full
+    disk or an unserializable value then leaves the previous file intact instead of
+    a truncated one (which would lose every point of the session on next start).
+    """
+    text = json.dumps(data, indent=2)  # fails before any file is touched
+    path = os.path.realpath(path)  # write through a symlink instead of replacing it
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                # Windows: an antivirus or the search indexer may hold the file
+                # open for a moment, which makes the swap fail. Try again shortly.
+                time.sleep(0.05 * (attempt + 1))
+        # Still locked: write in place as before rather than not saving at all
+        print(f"Could not replace {path} atomically, writing it in place")
+        with open(path, 'w') as f:
+            f.write(text)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 class SettingsManager:
@@ -197,8 +228,7 @@ class SettingsManager:
     def save_app_settings(self) -> bool:
         """Save application settings to file"""
         try:
-            with open(self.app_settings_file, 'w') as f:
-                json.dump(asdict(self.app_settings), f, indent=2)
+            _write_json_atomic(self.app_settings_file, asdict(self.app_settings))
             # print("Application settings saved - internal")
             return True
         except Exception as e:
@@ -219,7 +249,10 @@ class SettingsManager:
     # ==================== SESSION SETTINGS ====================
     
     def load_session_settings(self) -> bool:
-        """Load session settings from temp directory"""
+        """Load session settings from temp directory.
+        Settings missing from the file (older projects) get their default value."""
+        # Start clean, or they would keep the value of the session that was open before
+        self.session_settings = SessionSettings()
         try:
             if os.path.exists(self.session_settings_file):
                 with open(self.session_settings_file, 'r') as f:
@@ -242,8 +275,7 @@ class SettingsManager:
             from datetime import datetime
             self.session_settings.modified_timestamp = datetime.now().isoformat()
             
-            with open(self.session_settings_file, 'w') as f:
-                json.dump(asdict(self.session_settings), f, indent=2)
+            _write_json_atomic(self.session_settings_file, asdict(self.session_settings))
             return True
         except Exception as e:
             print(f"Error saving session settings: {e}")
@@ -291,9 +323,8 @@ class SettingsManager:
             matany_combined=self.app_settings.default_matany_combined,
             removal_method=self.app_settings.default_removal_method,
             inpaint_grow=self.app_settings.default_inpaint_grow,
-            minimax_steps=self.app_settings.default_minimax_steps,
+            removal_crop=self.app_settings.default_removal_crop,
             minimax_resolution=self.app_settings.default_minimax_resolution,
-            minimax_vae_tiling=self.app_settings.default_minimax_vae_tiling,
             propainterx_resolution=self.app_settings.default_propainterx_resolution,
             selected_object_id=self.app_settings.default_object_id,
             created_timestamp=timestamp,
@@ -306,8 +337,7 @@ class SettingsManager:
         """Save points to session directory"""
         try:
             os.makedirs(self.temp_dir, exist_ok=True)
-            with open(self.points_file, 'w') as f:
-                json.dump(points_list, f, indent=2)
+            _write_json_atomic(self.points_file, points_list)
             return True
         except Exception as e:
             print(f"Error saving points: {e}")
@@ -328,13 +358,15 @@ class SettingsManager:
     
     # ==================== CONVENIENCE METHODS ====================
     
-    def update_video_info(self, width: int, height: int, fps: float, total_frames: int, color_space: int, video_path: str = ""):
+    def update_video_info(self, width: int, height: int, fps: float, total_frames: int, color_space: int, video_path: str = "",
+                          pixel_aspect: str = "1"):
         """Update video information in session settings"""
         self.session_settings.video_width = width
         self.session_settings.video_height = height
         self.session_settings.video_fps = fps
         self.session_settings.total_frames = total_frames
         self.session_settings.color_space = color_space
+        self.session_settings.pixel_aspect = pixel_aspect
         if video_path:
             self.session_settings.video_file_path = video_path
     
@@ -375,9 +407,8 @@ class SettingsManager:
         """Get current inpainting parameters"""
         return {
             'inpaint_grow': self.session_settings.inpaint_grow,
-            'minimax_steps': self.session_settings.minimax_steps,
+            'removal_crop': self.session_settings.removal_crop,
             'minimax_resolution': self.session_settings.minimax_resolution,
-            'minimax_vae_tiling': self.session_settings.minimax_vae_tiling,
             'propainterx_resolution': self.session_settings.propainterx_resolution
         }
 

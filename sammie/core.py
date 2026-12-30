@@ -4,6 +4,8 @@ import os
 import numpy as np
 import torch
 import warnings
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from sammie.settings_manager import get_settings_manager
 
@@ -44,6 +46,7 @@ class VideoInfo:
     fps = 0
     total_frames = 0
     color_space = 1
+    pixel_aspect = "1"  # width / height of a pixel as a fraction, e.g. "64/45" for anamorphic video
 
 class DeviceManager:
     _device = None
@@ -193,23 +196,55 @@ class PointManager(CallbackMixin):
     def __init__(self):
         super().__init__()
         self.points = []  # List of dicts: {'frame': int, 'object_id': int, 'positive': bool, 'x': int, 'y': int}
+        self.tracked_masks = {}  # (frame, object_id) -> PNG data of the tracked mask that a point replaced
 
     def _notify(self, action, **kwargs):
-        """Notify callbacks of changes (overrides CallbackMixin to keep this class's distinct log prefix)"""
+        """Notify callbacks of changes. Disk errors are raised, so that the user sees them
+        instead of being left with masks that don't match the points."""
         for callback in self.callbacks:
             try:
                 callback(action, **kwargs)
+            except OSError:
+                raise
             except Exception as e:
                 print(f"Point callback error: {e}")
 
     def add_point(self, frame, object_id, positive, x, y):
         """Add a point"""
         point = {'frame': frame, 'object_id': object_id, 'positive': positive, 'x': x, 'y': y}
+        self._keep_tracked_mask(frame, object_id)
         self.points.append(point)
-        self._notify('add', point=point)
         settings_mgr = get_settings_manager()
         settings_mgr.save_points(self.points)
+        self._notify('add', point=point)
         return point
+
+    def _keep_tracked_mask(self, frame, object_id):
+        """Remember the mask that the first point of an object on a frame is about to replace.
+        It can only come from tracking, so replaying the points wouldn't restore it."""
+        if any(p['frame'] == frame and p['object_id'] == object_id for p in self.points):
+            return
+        mask_filename = os.path.join(mask_dir, f"{frame:05d}", matte_filename(object_id))
+        if os.path.exists(mask_filename):
+            with open(mask_filename, 'rb') as f:
+                self.tracked_masks[(frame, object_id)] = f.read()
+
+    def remove_masks_of_points(self, removed_points):
+        """Delete the masks that removed points belonged to. If no points are left for the object
+        on that frame, bring back the tracked mask they had replaced. Masks of other objects on
+        the same frames are kept: replaying the points wouldn't restore tracked ones."""
+        in_use = {(p['frame'], p['object_id']) for p in self.points}
+        for frame, object_id in {(p['frame'], p['object_id']) for p in removed_points}:
+            mask_filename = os.path.join(mask_dir, f"{frame:05d}", matte_filename(object_id))
+            tracked_mask = None
+            if (frame, object_id) not in in_use:
+                tracked_mask = self.tracked_masks.pop((frame, object_id), None)
+            if tracked_mask is not None:
+                os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
+                with open(mask_filename, 'wb') as f:
+                    f.write(tracked_mask)
+            elif os.path.exists(mask_filename):
+                os.remove(mask_filename)
 
     def remove_point(self, frame, object_id, x, y):
         """Remove a specific point"""
@@ -236,9 +271,7 @@ class PointManager(CallbackMixin):
         """Remove last point"""
         if self.points:
             point = self.points.pop()
-            mask_filename = os.path.join(mask_dir, f'{point["frame"]:05d}', f'{point["object_id"]}.png')
-            if os.path.exists(mask_filename):
-                os.remove(mask_filename)
+            self.remove_masks_of_points([point])
             settings_mgr = get_settings_manager()
             settings_mgr.save_points(self.points)
             self._notify('remove_last', point=point)
@@ -255,17 +288,13 @@ class PointManager(CallbackMixin):
 
     def clear_frame(self, frame):
         """Clear points for a frame"""
-        import shutil
         before_count = len(self.points)
         points_to_remove = [p for p in self.points if p['frame'] == frame]
         self.points = [p for p in self.points if p['frame'] != frame]
         removed_count = before_count - len(self.points)
 
         if removed_count > 0:
-            # Remove mask files for this frame
-            frame_mask_dir = os.path.join(mask_dir, f"{frame:05d}")
-            if os.path.exists(frame_mask_dir):
-                shutil.rmtree(frame_mask_dir)
+            self.remove_masks_of_points(points_to_remove)
             settings_mgr = get_settings_manager()
             settings_mgr.save_points(self.points)
             self._notify('clear_frame', frame=frame, count=removed_count, points=points_to_remove)
@@ -276,6 +305,7 @@ class PointManager(CallbackMixin):
         before_count = len(self.points)
         points_to_remove = [p for p in self.points if p['object_id'] == object_id]
         self.points = [p for p in self.points if p['object_id'] != object_id]
+        self.tracked_masks = {key: mask for key, mask in self.tracked_masks.items() if key[1] != object_id}
         removed_count = before_count - len(self.points)
 
         if removed_count > 0:
@@ -318,6 +348,35 @@ class PointManager(CallbackMixin):
 # Frame / mask loading utilities
 # .........................................................................................
 
+class BackgroundTasks:
+    """
+    Run save jobs on a few threads with a bounded queue. submit() blocks while the
+    queue is full, which limits RAM use. A failed job's exception is raised from a
+    later submit(), or when the with block ends.
+    """
+    def __init__(self, workers=None, max_pending=None):
+        workers = workers or min(4, os.cpu_count() or 1)
+        self.max_pending = max_pending or workers * 2
+        self._pool = ThreadPoolExecutor(workers)
+        self._pending = deque()
+
+    def submit(self, fn, *args):
+        if len(self._pending) >= self.max_pending:
+            self._pending.popleft().result()
+        self._pending.append(self._pool.submit(fn, *args))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        # Frames already queued are finished even if the run was cancelled
+        self._pool.shutdown(wait=True)
+        if exc_type is None:
+            for future in self._pending:
+                future.result()
+        return False
+
+
 def get_frame_extension():
     """Get the frame file extension from session settings, fallback to PNG"""
     settings_mgr = get_settings_manager()
@@ -330,15 +389,23 @@ def rgb16_to_rgb8(rgb16):
     return cv2.convertScaleAbs(rgb16, alpha=1 / 257)
 
 
+def read_frame(path):
+    """Read a frame file as RGB. Raises OSError if it is missing or damaged."""
+    image = cv2.imread(path)
+    if image is None:
+        raise OSError(f"Could not read frame {path}. The file is missing or damaged. "
+                      "Load the video again to restore it.")
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
 def load_base_frame(frame_number):
-    """Load the base frame image from disk"""
+    """Load the base frame image from disk. Returns None if it can't be read."""
     extension = get_frame_extension()
     frame_filename = os.path.join(frames_dir, f"{frame_number:05d}.{extension}")
-    if os.path.exists(frame_filename):
-        image = cv2.imread(frame_filename)
-        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    else:
-        print(f"{frame_filename} not found")
+    try:
+        return read_frame(frame_filename)
+    except OSError as e:
+        print(e)
         return None
 
 
@@ -506,6 +573,15 @@ def get_frame_range():
     return start_frame, end_frame, frames_to_process
 
 
+def limited_size(width, height, max_size, multiple=8, zero_means_unlimited=False):
+    """(width, height) that resize_to_limit produces for an image of this size."""
+    scale = 1.0
+    if not (zero_means_unlimited and max_size <= 0) and min(width, height) > max_size:
+        scale = max_size / min(width, height)
+    return (int(width * scale) // multiple * multiple,
+            int(height * scale) // multiple * multiple)
+
+
 def resize_to_limit(image, max_size, multiple=8, mask=False, interpolation=None,
                      always_resize=False, zero_means_unlimited=False):
     """
@@ -530,16 +606,7 @@ def resize_to_limit(image, max_size, multiple=8, mask=False, interpolation=None,
         Resized numpy array.
     """
     h, w = image.shape[:2]
-    min_side = min(h, w)
-
-    scale = 1.0
-    if zero_means_unlimited and max_size <= 0:
-        scale = 1.0
-    elif min_side > max_size:
-        scale = max_size / min_side
-
-    new_h = (int(h * scale) // multiple) * multiple
-    new_w = (int(w * scale) // multiple) * multiple
+    new_w, new_h = limited_size(w, h, max_size, multiple, zero_means_unlimited)
 
     if always_resize or (new_w, new_h) != (w, h):
         if interpolation is None:
@@ -547,6 +614,62 @@ def resize_to_limit(image, max_size, multiple=8, mask=False, interpolation=None,
         image = cv2.resize(image, (new_w, new_h), interpolation=interpolation)
 
     return image
+
+
+def compute_inpaint_crop_rect(bbox, frame_size, margin, multiple=8,
+                              context=0.25, min_context=32, min_side=384):
+    """
+    Turn a tight mask bounding box into a crop window for inpainting.
+
+    Unlike matting, inpainting needs to see plenty of background around the object,
+    so the padding is larger. The crop is not enlarged beyond that.
+
+    Args:
+        bbox:        (x1, y1, x2, y2) pixel-inclusive box around the mask on all frames
+        frame_size:  (width, height) of the source frames
+        margin:      pixels beyond the bbox that compositing may touch (grow + feather)
+        multiple:    crop dimensions are aligned to this value where the frame allows
+        context:     padding per side as a fraction of the bbox size
+        min_context: minimum background per side, in addition to margin
+        min_side:    smallest crop dimension (frame permitting)
+
+    Returns:
+        (x1, y1, x2, y2) pixel-inclusive, or None if the full frame should be used.
+    """
+    frame_w, frame_h = frame_size
+    x1, y1, x2, y2 = bbox
+
+    def round_up(v):
+        return -(-int(v) // multiple) * multiple
+
+    # Required region: the object plus its context, clamped to the frame
+    pad_x = max(margin + min_context, int((x2 - x1 + 1) * context))
+    pad_y = max(margin + min_context, int((y2 - y1 + 1) * context))
+    x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+    x2, y2 = min(frame_w - 1, x2 + pad_x), min(frame_h - 1, y2 + pad_y)
+
+    req_w = min(frame_w, round_up(max(x2 - x1 + 1, min_side)))
+    req_h = min(frame_h, round_up(max(y2 - y1 + 1, min_side)))
+
+    # Not worth cropping if it covers nearly the whole frame
+    if req_w * req_h >= 0.9 * frame_w * frame_h:
+        return None
+
+    # Center on the required region, shifting as needed to stay inside the frame
+    left = min(max(0, (x1 + x2 + 1 - req_w) // 2), frame_w - req_w)
+    top = min(max(0, (y1 + y2 + 1 - req_h) // 2), frame_h - req_h)
+    return (left, top, left + req_w - 1, top + req_h - 1)
+
+
+def fit_to_pixel_budget(size, budget_size, multiple=8):
+    """
+    Processing size for a (width, height) crop: native if it fits within the area of
+    budget_size, otherwise downscaled to fit. Aligned down to `multiple`.
+    """
+    w, h = size
+    scale = min(1.0, (budget_size[0] * budget_size[1] / (w * h)) ** 0.5)
+    return (max(multiple, int(w * scale) // multiple * multiple),
+            max(multiple, int(h * scale) // multiple * multiple))
 
 
 # .........................................................................................
@@ -606,22 +729,21 @@ def remove_small_dots(mask, dots_value):
     max_dot_area = dots_value ** 2
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
-    cleaned_mask = np.zeros_like(mask)
-    for label in range(1, num_labels):  # skip background
-        if stats[label, cv2.CC_STAT_AREA] > max_dot_area:
-            cleaned_mask[labels == label] = 255
-
-    return cleaned_mask
+    # Remap every label to 255 (keep) or 0 (dot) with a lookup table and remove them all at once.
+    lut = np.zeros(num_labels, dtype=mask.dtype)
+    lut[1:] = np.where(stats[1:, cv2.CC_STAT_AREA] > max_dot_area, 255, 0)  # label 0 is background
+    return lut[labels]
 
 
 def grow_shrink(mask, grow_value):
-    kernel = np.ones((abs(grow_value) + 1, abs(grow_value) + 1), np.uint8)
+    if grow_value == 0:
+        return mask
+    radius = abs(grow_value)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
     if grow_value > 0:
         return cv2.dilate(mask, kernel, iterations=1)
-    elif grow_value < 0:
-        return cv2.erode(mask, kernel, iterations=1)
     else:
-        return mask
+        return cv2.erode(mask, kernel, iterations=1)
 
 
 def apply_border_fix(mask, border_size):
@@ -749,98 +871,83 @@ def change_gamma(mask, gamma_value):
 # Crop / bounding-box utilities
 # .........................................................................................
 
-def compute_mask_bounding_box(frame_range, object_ids, combine_ids=None, buffer=0.10):
+def find_mask_bbox(frame_numbers, object_ids, object_id_filter=None,
+                   on_progress=None, stop_when=None):
     """
-    Scan all mask files across a frame range and return a single crop rect that
-    covers every non-black pixel in every frame, plus a proportional buffer zone.
-    The rect is clamped to the frame dimensions and snapped to multiples of 8.
+    Tight box around the postprocessed masks on all the given frames. Frames are
+    read in parallel (OpenCV releases the GIL).
 
     Args:
-        frame_range: iterable of absolute frame numbers to scan
-        object_ids:  list of object IDs whose masks should be considered.
-                     When combine_ids is set, object_ids is ignored and
-                     combine_ids is used instead (mirrors _load_batch logic).
-        combine_ids: optional list of object IDs to union per frame (combined mode)
-        buffer:      fractional padding added beyond the tight bounding box,
-                     relative to the cropped region's own width/height (default 0.10)
+        frame_numbers:    absolute frame numbers to scan
+        object_ids:       as for load_postprocessed_masks_for_frame
+        object_id_filter: as for load_postprocessed_masks_for_frame
+        on_progress:      callable(done, total), called on the calling thread.
+                          Return False to cancel.
+        stop_when:        callable(bbox) -> True if scanning further is pointless
 
     Returns:
-        (x1, y1, x2, y2) integers — pixel-inclusive crop rect aligned to multiples
-        of 8, or None if no non-black pixels were found in any mask.
+        (x1, y1, x2, y2) pixel-inclusive, None if all masks are blank,
+        or False if cancelled.
     """
-    ids_to_scan = combine_ids if combine_ids is not None else object_ids
-
-    global_x1 = None
-    global_y1 = None
-    global_x2 = None
-    global_y2 = None
-    frame_w = VideoInfo.width
-    frame_h = VideoInfo.height
-
-    for frame_num in frame_range:
-        # Build the union mask for this frame across all relevant object IDs
-        union_mask = None
-        for oid in ids_to_scan:
-            mask_path = os.path.join(mask_dir, f"{frame_num:05d}", f"{oid}.png")
-            if not os.path.exists(mask_path):
-                continue
-            m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-            if m is None:
-                continue
-            union_mask = m if union_mask is None else np.maximum(union_mask, m)
-
-        if union_mask is None or not np.any(union_mask):
-            continue
-
-        union_mask = apply_mask_postprocessing(union_mask)
-
-        # Update frame dimensions from actual mask if VideoInfo isn't populated yet
-        h, w = union_mask.shape
-        if frame_w == 0:
-            frame_w = w
-        if frame_h == 0:
-            frame_h = h
-
-        # Find non-black pixel extents for this frame
-        rows = np.any(union_mask > 0, axis=1)
-        cols = np.any(union_mask > 0, axis=0)
-        y1 = int(np.argmax(rows))
-        y2 = int(len(rows) - 1 - np.argmax(rows[::-1]))
-        x1 = int(np.argmax(cols))
-        x2 = int(len(cols) - 1 - np.argmax(cols[::-1]))
-
-        global_x1 = x1 if global_x1 is None else min(global_x1, x1)
-        global_y1 = y1 if global_y1 is None else min(global_y1, y1)
-        global_x2 = x2 if global_x2 is None else max(global_x2, x2)
-        global_y2 = y2 if global_y2 is None else max(global_y2, y2)
-
-        # Early exit: if the bounding box already covers >= 90% of the frame
-        # in both dimensions, cropping won't save meaningful work.
-        if ((global_x2 - global_x1) >= frame_w * 0.9 and (global_y2 - global_y1) >= frame_h * 0.9):
+    def frame_bbox(frame_number):
+        mask = load_postprocessed_masks_for_frame(
+            frame_number, object_ids, object_id_filter=object_id_filter)
+        if mask is None:
             return None
+        x, y, w, h = cv2.boundingRect(mask)
+        return (x, y, x + w - 1, y + h - 1) if w else None
 
-    if global_x1 is None:
+    frame_numbers = list(frame_numbers)
+    total = len(frame_numbers)
+    workers = min(8, os.cpu_count() or 1)
+    box = None
+    with ThreadPoolExecutor(workers) as pool:
+        for start in range(0, total, workers):
+            for b in pool.map(frame_bbox, frame_numbers[start:start + workers]):
+                if b is not None:
+                    box = b if box is None else (min(box[0], b[0]), min(box[1], b[1]),
+                                                 max(box[2], b[2]), max(box[3], b[3]))
+            if on_progress and on_progress(min(start + workers, total), total) is False:
+                return False
+            if box and stop_when and stop_when(box):
+                break
+    return box
+
+
+def compute_matting_crop_rect(bbox, frame_size, buffer=0.10):
+    """
+    Turn a tight mask bounding box into a crop window for matting: a small buffer
+    (at least 32px per side), with a size that is a multiple of 8 where the frame
+    allows, so that the crop doesn't need to be resampled for the model.
+
+    Returns (x1, y1, x2, y2) pixel-inclusive, or None if the full frame should be used.
+    """
+    if bbox is None:
+        return None
+    frame_w, frame_h = frame_size
+    x1, y1, x2, y2 = bbox
+    if (x2 - x1) >= frame_w * 0.9 and (y2 - y1) >= frame_h * 0.9:
         return None
 
-    # Add buffer relative to the size of the cropped region itself,
-    # with a minimum of 32px per side to ensure small objects have enough context.
-    crop_w = global_x2 - global_x1
-    crop_h = global_y2 - global_y1
-    pad_x = max(32, int(crop_w * buffer))
-    pad_y = max(32, int(crop_h * buffer))
+    pad_x = max(32, int((x2 - x1) * buffer))
+    pad_y = max(32, int((y2 - y1) * buffer))
+    x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+    x2, y2 = min(frame_w - 1, x2 + pad_x), min(frame_h - 1, y2 + pad_y)
 
-    global_x1 = max(0, global_x1 - pad_x)
-    global_y1 = max(0, global_y1 - pad_y)
-    global_x2 = min(frame_w - 1, global_x2 + pad_x)
-    global_y2 = min(frame_h - 1, global_y2 + pad_y)
+    # Grow the size to a multiple of 8, shifting as needed to stay inside the frame
+    crop_w = min(frame_w, (x2 - x1 + 8) // 8 * 8)
+    crop_h = min(frame_h, (y2 - y1 + 8) // 8 * 8)
+    left, top = min(x1, frame_w - crop_w), min(y1, frame_h - crop_h)
+    return (left, top, left + crop_w - 1, top + crop_h - 1)
 
-    # Snap to multiples of 8 (expand outward to avoid clipping content)
-    global_x1 = (global_x1 // 8) * 8
-    global_y1 = (global_y1 // 8) * 8
-    global_x2 = min(frame_w - 1, ((global_x2 + 7) // 8) * 8)
-    global_y2 = min(frame_h - 1, ((global_y2 + 7) // 8) * 8)
 
-    return (global_x1, global_y1, global_x2, global_y2)
+def crop_and_resize(image, crop_rect, process_size, mask=False):
+    """Crop to crop_rect, then resize to process_size (width, height)."""
+    image = apply_crop(image, crop_rect)
+    if (image.shape[1], image.shape[0]) != process_size:
+        interpolation = cv2.INTER_NEAREST if mask else cv2.INTER_AREA
+        return cv2.resize(image, process_size, interpolation=interpolation)
+    return np.ascontiguousarray(image)
 
 
 def apply_crop(image, crop_rect):
@@ -849,7 +956,7 @@ def apply_crop(image, crop_rect):
 
     Args:
         image:     numpy array (H, W) or (H, W, C)
-        crop_rect: (x1, y1, x2, y2) as returned by compute_mask_bounding_box
+        crop_rect: (x1, y1, x2, y2) as returned by compute_*_crop_rect
 
     Returns:
         Cropped numpy array.
@@ -864,7 +971,7 @@ def expand_to_full(image, crop_rect, full_w, full_h):
 
     Args:
         image:     numpy array (H, W) or (H, W, C) — the cropped region
-        crop_rect: (x1, y1, x2, y2) as returned by compute_mask_bounding_box
+        crop_rect: (x1, y1, x2, y2) as returned by compute_*_crop_rect
         full_w:    original frame width
         full_h:    original frame height
 
