@@ -7,16 +7,34 @@
 [![GitHub Code License](https://img.shields.io/github/license/Zarxrax/Sammie-Roto-2)](LICENSE)
 [![Discord](https://img.shields.io/discord/1437589475369811970?label=Discord&color=blue)](https://discord.gg/jb5qrFyGFF)
 
-> **This is a fork of [Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2) by Zarxrax.** The `render-queue` branch adds:
-> - [Find objects by text](#find-objects-by-text-optional), such as "person, red car".
-> - [Run without the interface](#run-without-the-interface-optional), for scripts and other programs.
-> - [A render queue menu](#render-queue-optional), which sends projects to [RotoRenderQueue](https://github.com/c4p0/RotoRenderQueue).
->
-> The downloads linked below are the original releases, without these additions. To get them, clone this branch and run its installer:
-> `git clone -b render-queue https://github.com/c4p0/Sammie-Roto-2.git`
->
-> To update, use `git pull` and then **Reinstall/Repair** in the installer, without downloading the program files. The updates of the installer and the application replace this branch with `main`, which does not have these additions.
+## About this fork
+This is a fork of [Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2) by Zarxrax. This branch, `render-queue`, has everything in the development version of the original, and adds ways to select objects by text and to render many clips without watching over them:
 
+| Feature | What it is for | What it needs |
+| --- | --- | --- |
+| [Find objects by text](#find-objects-by-text-optional) | Type "person, red car" and choose which of the objects found to add, instead of clicking on them | Text search, which is optional in the installer. Not available with AMD ROCm |
+| [Queue menu](#render-queue-optional) | Send the open project to a queue, and see how each clip is going | [RotoRenderQueue](https://github.com/c4p0/RotoRenderQueue), on Linux |
+| [Shared folder](#render-queue-optional) | Send projects from several computers to one or more render machines | A folder that all of them can use. The render machines need Linux and RotoRenderQueue; the others only this fork |
+| [Run without the interface](#run-without-the-interface-optional) | Render a clip from a script or another program | Nothing else, or text search to select by text |
+| [Select points for other programs](#run-without-the-interface-optional) | Open the interface to select the objects of several clips, one after another | Nothing else |
+
+The rest works as in the original: segmentation, matting, object removal and export. Projects are the same `.sammie` files.
+
+**Which one do I need?** To mask one clip at a time by clicking, use the [original](https://github.com/Zarxrax/Sammie-Roto-2). To select by text, or to render many clips with RotoRenderQueue, use this fork: RotoRenderQueue does not work with the original.
+
+**Install this fork:** the downloads in [Installation](#installation) are the original releases, without these additions. Clone this branch instead, and run its installer (`install.bat` on Windows):
+
+```bash
+git clone -b render-queue https://github.com/c4p0/Sammie-Roto-2.git
+cd Sammie-Roto-2
+bash install.sh
+```
+
+**Update it:** use `git pull` and then **Reinstall/Repair** in the installer, without downloading the program files. The updates of the installer and the application replace this fork with the original.
+
+Please report problems with these additions [in RotoRenderQueue](https://github.com/c4p0/RotoRenderQueue/issues), not in the original project.
+
+## About Sammie-Roto 2
 **Please add a Github Star if you find it useful!**
 
 Sammie-Roto 2 is an easy-to-use, cross-platform desktop application for AI assisted masking of video clips. It has 3 primary functions:
@@ -36,6 +54,8 @@ Sammie-Roto 2 is free and open source, but runs models produced by several exter
 ## Need more help? [Join the Discord](https://discord.gg/jb5qrFyGFF)!
 
 ### Installation
+These are the original releases. For this fork, see [About this fork](#about-this-fork).
+
 #### Windows:
 - [Download latest version](https://github.com/Zarxrax/Sammie-Roto-2/releases/latest/download/Sammie-Roto.zip)
 - Extract the zip archive to any location that doesn't restrict write permissions (don't put it in Program Files)
