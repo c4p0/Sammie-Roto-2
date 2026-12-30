@@ -12,10 +12,11 @@ This is a fork of [Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2) by Z
 
 | Feature | What it is for | What it needs |
 | --- | --- | --- |
-| [Find objects by text](#find-objects-by-text-optional) | Type "person, red car" and choose which of the objects found to add, instead of clicking on them | Text search, which is optional in the installer. Not available with AMD ROCm |
+| [Find objects by text](#find-objects-by-text-optional) | Type "person, red car" and choose which of the objects found to add, instead of clicking on them | An optional install that the installer offers. Not available with AMD ROCm |
+| [Refine edges](#refine-edges-optional) | Get cleaner edges with MatAnyone2 and MatAnyone-E, above all in 1080p video | The same optional install as text search. Not available with AMD ROCm |
 | [Queue menu](#render-queue-optional) | Send the open project to a queue, and see how each clip is going | [RotoRenderQueue](https://github.com/c4p0/RotoRenderQueue), on Linux |
 | [Shared folder](#render-queue-optional) | Send projects from several computers to one or more render machines | A folder that all of them can use. The render machines need Linux and RotoRenderQueue; the others only this fork |
-| [Run without the interface](#run-without-the-interface-optional) | Render a clip from a script or another program | Nothing else, or text search to select by text |
+| [Run without the interface](#run-without-the-interface-optional) | Render a clip from a script or another program | Nothing else, or the optional install to select by text |
 | [Select points for other programs](#run-without-the-interface-optional) | Open the interface to select the objects of several clips, one after another | Nothing else |
 
 The rest works as in the original: segmentation, matting, object removal and export. Projects are the same `.sammie` files.
@@ -77,9 +78,16 @@ These are the original releases. For this fork, see [About this fork](#about-thi
 - To launch the program, execute `bash run_sammie.sh` in the terminal or find the shortcut in the applications menu.
 
 ### Find objects by text (optional)
-Answer yes to text search in the installer. To add it later, run the installer again and choose Reinstall/Repair. It is not available with the AMD ROCm backend.
+Answer yes to text search and edge refinement in the installer. To add it later, run the installer again and choose Reinstall/Repair. It is not available with the AMD ROCm backend.
 
 **Find by Text** finds objects in the current frame from a short description, such as "person, red car", and adds the ones you choose. It uses [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO), which is downloaded the first time (0.9 GB).
+
+### Refine edges (optional)
+It needs the same optional install as text search. **Refine Edges**, in the Matting tab, goes over the edges of the finished mattes with [ViTMatte](https://github.com/hustvl/ViTMatte), which is downloaded the first time (0.1 GB). It works with MatAnyone2 and MatAnyone-E, and is off by default.
+
+- With 1080p video it cleaned the edges in most of the clips tested, above all with a segmentation Shrink/Grow of 18. In 4K the difference was hard to see.
+- It is slow: matting takes several times longer.
+- It only changes the area around the edge, so it does not recover loose hair that the matte is missing. It can also fill small gaps between hairs. For loose hair, VideoMaMa with a Shrink/Grow of 0 gives better results.
 
 ### Run without the interface (optional)
 `python -m sammie.headless job.json` runs one clip from start to finish: it loads a video or project, selects the objects by text (or uses the points saved in the project), tracks, mattes, and exports a PNG sequence. It does not touch the session of the application. The job is described at the start of [sammie/headless.py](sammie/headless.py).

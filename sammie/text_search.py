@@ -20,7 +20,7 @@ import torch
 GROUNDING_DINO_DIR = os.path.join("checkpoints", "grounding_dino")
 INSTALL_HINT = (
     "This needs the optional 'transformers' package.\n\n"
-    "Run the installer again, choose Reinstall/Repair and answer yes to text search."
+    "Run the installer again, choose Reinstall/Repair and answer yes to text search and edge refinement."
 )
 
 

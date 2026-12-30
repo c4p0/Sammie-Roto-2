@@ -8,9 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 from PySide6.QtWidgets import QProgressDialog, QApplication, QMessageBox
 from PySide6.QtCore import Qt
-from sammie import core
+from sammie import core, edge_refine
 from sammie.settings_manager import get_settings_manager
-from sammie.model_downloader import ensure_models
+from sammie.model_downloader import ensure_models, VITMATTE_FILES
 from sammie.gui_widgets import show_message_dialog
 
 class MattingManager(core.CallbackMixin):
@@ -231,6 +231,12 @@ class MatAnyManager(MattingManager):
 
     BACKEND = "matanyone"
 
+    @staticmethod
+    def _refines_edges():
+        settings_mgr = get_settings_manager()
+        return (settings_mgr.get_session_setting("matany_refine", False)
+                and settings_mgr.get_session_setting("matany_model", "MatAnyone2") in edge_refine.MODELS)
+
     def load_matting_model(self, load_to_cpu=False, parent_window=None):
         """Load the MatAnyone model and return processor"""
         from matanyone.utils.get_default_model import get_matanyone_model
@@ -252,6 +258,12 @@ class MatAnyManager(MattingManager):
         else:
             checkpoint = "./checkpoints/matanyone.pth"
             if not ensure_models("matanyone", parent=parent_window):
+                return False  # user cancelled or download failed
+
+        if self._refines_edges():
+            if not edge_refine.is_installed():
+                raise RuntimeError(edge_refine.INSTALL_HINT)
+            if not ensure_models(VITMATTE_FILES, parent=parent_window):
                 return False  # user cancelled or download failed
 
         matanyone = get_matanyone_model(checkpoint, device=device)
@@ -405,6 +417,11 @@ class MatAnyManager(MattingManager):
                 else:
                     total_operations += keyframes[i + 1] - keyframes[i]
 
+        refine_edges = self._refines_edges()
+        matting_operations = total_operations
+        if refine_edges:
+            total_operations += frames_to_process * len(object_keyframes)
+
         # Create the matting directory and delete the mattes this run replaces
         self._prepare_matte_output(use_combined)
 
@@ -451,6 +468,16 @@ class MatAnyManager(MattingManager):
                 else:
                     operations_completed += keyframes[i + 1] - keyframes[i]  # between keyframes
 
+        if refine_edges and not progress_dialog.wasCanceled():
+            try:
+                self._refine_edges(list(object_keyframes), start_frame, end_frame, device, progress_dialog,
+                                   matting_operations, total_operations, pbar, parent_window)
+            except Exception:
+                pbar.close()
+                progress_dialog.close()
+                self.propagated = False
+                raise
+
         # Close tqdm progress bar
         pbar.close()
 
@@ -471,6 +498,58 @@ class MatAnyManager(MattingManager):
             print("Matting completed")
             self._notify('matting_complete')
             return 1
+
+    def _refine_edges(self, object_ids, start_frame, end_frame, device, progress_dialog, operations_completed,
+                      total_operations, pbar, parent_window):
+        """Refine the mattes that this run has just saved. Stops if the user cancels."""
+        # The matting model is not needed any more, so its memory is freed first
+        self.processor = self._network = None
+        gc.collect()
+        core.DeviceManager.clear_cache()
+        progress_dialog.setLabelText("Refining edges...")
+        pbar.set_description("Refining edges")
+        display_update_frequency = get_settings_manager().get_app_setting("display_update_frequency", 5)
+        extension = core.get_frame_extension()
+
+        items = []
+        for object_id in object_ids:
+            for frame_number in range(start_frame, end_frame + 1):
+                matte_path = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
+                if os.path.exists(matte_path):
+                    items.append((frame_number, matte_path))
+
+        def read(item):
+            frame_number, matte_path = item
+            matte = cv2.imread(matte_path, cv2.IMREAD_GRAYSCALE)
+            if matte is None:
+                raise OSError(f"The matte could not be read: {matte_path}")
+            image = core.read_frame(os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}"))
+            return image, matte.astype(np.float32) / 255
+
+        predict = edge_refine.ViTMatte(device)
+        last_frame_number = None
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(read, items[0]) if items else None
+                for i, (frame_number, matte_path) in enumerate(items):
+                    if progress_dialog.wasCanceled():
+                        break
+                    image, alpha = pending.result()
+                    if i + 1 < len(items):
+                        pending = pool.submit(read, items[i + 1])
+                    refined = edge_refine.refine(predict, image, alpha)
+                    core.imwrite(matte_path, (refined * 255).round().astype(np.uint8))
+                    last_frame_number = frame_number
+
+                    if frame_number % display_update_frequency == 0:
+                        parent_window.frame_slider.setValue(frame_number)
+                    pbar.update(1)
+                    progress_dialog.setValue((operations_completed + i + 1) * 100 // total_operations)
+                    QApplication.processEvents()
+        finally:
+            del predict
+            core.DeviceManager.clear_cache()
+            self._force_display_update(parent_window, last_frame_number)
 
     def _measure_masks(self, start_frame, end_frame, parent_window):
         """

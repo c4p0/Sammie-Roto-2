@@ -661,7 +661,7 @@ def setup(reinstall=False):
     textsearch = False
     if not backend.startswith("rocm-"):
         textsearch = ask_yes_no(
-            "\nInstall support for finding objects by text?", default=reinstall and textsearch_installed())
+            "\nInstall support for finding objects by text and refining edges?", default=reinstall and textsearch_installed())
 
     # 3. Model download -- fresh install only
     download_models_now = False

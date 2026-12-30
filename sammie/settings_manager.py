@@ -48,6 +48,7 @@ class ApplicationSettings:
     default_matany_overlap: int = 2
     default_matany_chunk: int = 16
     default_matany_combined: bool = False
+    default_matany_refine: bool = False
 
     # Object Removal Processing defaults
     default_removal_method: str = "MiniMax-Remover"
@@ -130,6 +131,7 @@ class SessionSettings:
     matany_overlap: int = 2
     matany_chunk: int = 16
     matany_combined: bool = False
+    matany_refine: bool = False
 
     # Object removal parameters
     removal_method: str = "MiniMax-Remover"
@@ -327,6 +329,7 @@ class SettingsManager:
             matany_overlap=self.app_settings.default_matany_overlap,
             matany_chunk=self.app_settings.default_matany_chunk,
             matany_combined=self.app_settings.default_matany_combined,
+            matany_refine=self.app_settings.default_matany_refine,
             removal_method=self.app_settings.default_removal_method,
             inpaint_grow=self.app_settings.default_inpaint_grow,
             removal_crop=self.app_settings.default_removal_crop,
@@ -406,7 +409,8 @@ class SettingsManager:
             'matany_res': self.session_settings.matany_res,
             'matany_overlap': self.session_settings.matany_overlap,
             'matany_chunk': self.session_settings.matany_chunk,
-            'matany_combined': self.session_settings.matany_combined
+            'matany_combined': self.session_settings.matany_combined,
+            'matany_refine': self.session_settings.matany_refine
         }
     
     def get_inpainting_params(self) -> Dict[str, Any]:

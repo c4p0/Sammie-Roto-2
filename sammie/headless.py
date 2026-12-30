@@ -68,7 +68,7 @@ SETTINGS = {
     "matany_model": {"MatAnyone", "MatAnyone2", "MatAnyone-E", "VideoMaMa"},
     "matany_grow": (int, -1000, 1000), "matany_gamma": (NUMBER, 0.01, 100),
     "matany_res": (int, 0, 16384), "matany_overlap": (int, 0, 64), "matany_chunk": (int, 1, 256),
-    "matany_combined": {True, False},
+    "matany_combined": {True, False}, "matany_refine": {True, False},
 }
 
 _cancel = threading.Event()

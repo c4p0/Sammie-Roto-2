@@ -25,6 +25,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from sammie import sammie
 from sammie.resources import resources
 from sammie import core
+from sammie import edge_refine
 from sammie import matting
 from sammie import removal
 from sammie.export_image_dialog import ImageExportDialog
@@ -530,6 +531,12 @@ class MattingTab(QWidget):
         self.combined_mask_checkbox = QCheckBox("Combine All Objects")
         self.combined_mask_checkbox.setToolTip("If checked, all objects will be merged and processed as a single object.")
 
+        self.refine_edges_checkbox = QCheckBox("Refine Edges")
+        self.refine_edges_checkbox.setToolTip(
+            "Refine the edges of the finished mattes with ViTMatte.\n"
+            "It takes longer, and helps most with 1080p video.\n"
+            "It does not recover loose hair that the matte is missing: use VideoMaMa for that.")
+
         # Connect to save settings when changed
         self.matany_model_combo.currentTextChanged.connect(self._save_model_setting)
         self.matany_res_combo.currentTextChanged.connect(self._save_resolution_setting)
@@ -541,6 +548,9 @@ class MattingTab(QWidget):
         )
         self.combined_mask_checkbox.stateChanged.connect(
             lambda state: settings_mgr.set_session_setting("matany_combined", self.combined_mask_checkbox.isChecked())
+        )
+        self.refine_edges_checkbox.stateChanged.connect(
+            lambda state: settings_mgr.set_session_setting("matany_refine", self.refine_edges_checkbox.isChecked())
         )
 
         model_layout.addWidget(model_label)
@@ -561,6 +571,7 @@ class MattingTab(QWidget):
         processing_layout.addLayout(overlap_layout)
         processing_layout.addLayout(chunk_layout)
         processing_layout.addWidget(self.combined_mask_checkbox)
+        processing_layout.addWidget(self.refine_edges_checkbox)
         layout.addWidget(processing_group)
 
         # Parameters
@@ -708,6 +719,7 @@ class MattingTab(QWidget):
         settings_mgr = get_settings_manager()
         settings_mgr.set_session_setting("matany_model", value)
         self._update_instructions(value)
+        self.refine_edges_checkbox.setVisible(value in edge_refine.MODELS)
 
         # Show overlap and chunk size only for VideoMaMa
         if value == "VideoMaMa":
@@ -787,6 +799,10 @@ class MattingTab(QWidget):
         # Load combined checkbox
         combined = settings_mgr.get_session_setting("matany_combined", False)
         self.combined_mask_checkbox.setChecked(combined)
+
+        # Load refine edges checkbox
+        self.refine_edges_checkbox.setChecked(settings_mgr.get_session_setting("matany_refine", False))
+        self.refine_edges_checkbox.setVisible(model in edge_refine.MODELS)
 
         # Update gamma slider
         gamma = settings_mgr.get_session_setting("matany_gamma", 1.0)
@@ -2540,6 +2556,7 @@ class MainWindow(QMainWindow):
         # Save current matting settings as the new defaults
         self.settings_mgr.set_app_setting("default_matany_model", matting_model)
         self.settings_mgr.set_app_setting("default_matany_combined", combined)
+        self.settings_mgr.set_app_setting("default_matany_refine", self.settings_mgr.get_session_setting("matany_refine", False))
         self.settings_mgr.set_app_setting("default_matany_res", self.settings_mgr.get_session_setting("matany_res", 1080))
         self.settings_mgr.set_app_setting("default_matany_overlap", self.settings_mgr.get_session_setting("matany_overlap", 2))
         self.settings_mgr.set_app_setting("default_matany_chunk", self.settings_mgr.get_session_setting("matany_chunk", 16))

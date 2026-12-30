@@ -565,6 +565,20 @@ for _name, _file_md5 in {
     )
     GROUNDING_DINO_FILES.append(f"grounding_dino/{_name}")
 
+# Refines the edges of mattes (sammie/edge_refine.py)
+VITMATTE_FILES = []
+for _name, _file_md5 in {
+    "config.json": "2e90922318590835699ce7791bdeae95",
+    "model.safetensors": "df8bd5b9af32d117273e6a5296e98786",
+}.items():
+    MODEL_REGISTRY[f"vitmatte/{_name}"] = DownloadSpec(
+        url="https://huggingface.co/hustvl/vitmatte-small-composition-1k/resolve/"
+            f"6a58ad7646403c1df626fbd746900aec7361ea1d/{_name}",
+        md5=_file_md5,
+        dest_dir="checkpoints/vitmatte",
+    )
+    VITMATTE_FILES.append(f"vitmatte/{_name}")
+
 # ---------------------------------------------------------------------------
 # CLI entrypoint  —  python model_downloader.py [KEY …]
 # ---------------------------------------------------------------------------
