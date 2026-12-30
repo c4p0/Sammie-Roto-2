@@ -57,13 +57,8 @@ def log_exception(exc_type, exc_value, exc_traceback):
     error_message += ''.join(tb_lines)
     error_message += "-" * 50 + "\n"
     
-    try:
-        with open("sammie_debug.log", "w", encoding="utf-8") as f:
-            f.write(error_message)
-    except:
-        pass  # Don't let logging errors crash the app
-        
-    # Also send to console redirect if it exists
+    # The console redirect also writes to sammie_debug.log. Opening the file here as well
+    # would erase what it has logged so far.
     if hasattr(sys, 'stdout') and hasattr(sys.stdout, 'write'):
         try:
             sys.stdout.write(error_message)
@@ -1922,6 +1917,7 @@ class MainWindow(QMainWindow):
             
         elif action == 'clear_all':
             self.sam_manager.clear_tracking()
+            self.point_manager.tracked_masks.clear()
             self._invalidate_deduplication()
             self.matany_manager.propagated = False
             self.removal_manager.propagated = False
@@ -2100,8 +2096,10 @@ class MainWindow(QMainWindow):
     def delete_selected_point(self):
         """Delete the currently selected point in the table"""
         if hasattr(self, 'point_table'):
-            row = self.point_table.selectionModel().currentIndex().row()
-            self.point_table.delete_selected_row(single_row=row)
+            # Not currentIndex(): it stays on a row after the selection is cleared
+            selected_rows = self.point_table.selectionModel().selectedRows()
+            if selected_rows:
+                self.point_table.delete_selected_row(single_row=selected_rows[0].row())
 
     def replay_all_points(self):
         """Replay all points to rebuild masks"""
@@ -2399,6 +2397,7 @@ class MainWindow(QMainWindow):
     def clear_tracking_data(self):
         """Clear tracking data"""
         self.sam_manager.clear_tracking()  # This already handles the clearing both propagated and deduplicated
+        self.point_manager.tracked_masks.clear()
         self.matany_manager.propagated = False # Clear matting flag
         self._invalidate_deduplication() # Clear deduplication flag and its backup
         self.update_tracking_status()
@@ -3043,6 +3042,7 @@ class MainWindow(QMainWindow):
 
         # Clear all points and propagation data
         self.point_manager.clear_all()
+        self.point_manager.tracked_masks.clear()
         self.sam_manager.propagated = False
         self._invalidate_deduplication()
         self.matany_manager.propagated = False
@@ -3145,6 +3145,7 @@ class MainWindow(QMainWindow):
             # Points of the session. Always set them, so none are left over from the
             # previous session when a project without points is loaded.
             self.point_manager.points = (self.settings_mgr.load_points() if session_loaded else None) or []
+            self.point_manager.tracked_masks.clear()
             self._refresh_table()
             if session_loaded:
                 # Load UI state from session
