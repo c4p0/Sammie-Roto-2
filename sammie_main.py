@@ -881,18 +881,17 @@ class ObjectRemovalTab(QWidget):
 
         if method == "MiniMax-Remover":
             instruction_content = """
-            • Object removal uses inpainting to fill in areas where objects have been removed.<br>
-            • You first need to <b>run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
-            • MiniMax-Remover gives good quality, but VRAM use grows with the number of frames in the video. Keep clips to a few seconds.<br>
+            • <b>Run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
+            • MiniMax-Remover uses a video diffusion model to fill in the masked areas.<br>
+            • MiniMax-Remover can be significantly slower than ProPainterX.<br>
             • MiniMax-Remover is licensed under <a href="https://spdx.org/licenses/CC-BY-NC-4.0">CC-BY-NC-4.0</a>.<br>
             """
 
         elif method == "ProPainterX":
             instruction_content = """
-            • Object removal uses inpainting to fill in areas where objects have been removed.<br>
-            • You first need to <b>run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
-            • ProPainterX handles longer clips more efficiently than MiniMax-Remover, but quality is usually worse.<br>
-            • ProPainterX works best on objects that are in motion, and may produce artifacts on static objects.<br>
+            • <b>Run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
+            • ProPainterX attempts to patch masked regions based on surrounding frames. <br>
+            • ProPainterX works better on moving objects than on static ones.<br>
             • ProPainterX is free for non-commercial use, requires <a href="https://github.com/sczhou/ProPainter?tab=License-1-ov-file">permission for commercial use</a>.<br>
             """
 
@@ -917,7 +916,7 @@ class ObjectRemovalTab(QWidget):
         if index >= 0:
             self.method_combo.setCurrentIndex(index)
         
-        self.method_combo.setToolTip("MiniMax-Remover: Good quality but can only process a few seconds of video.<br>ProPainterX: Worse quality but handles longer clips more efficiently.")
+        self.method_combo.setToolTip("MiniMax-Remover: Good quality but slow.<br>ProPainterX: Works better on moving objects than static ones.")
         self.method_combo.currentTextChanged.connect(self._on_method_changed)
         
         method_layout.addWidget(self.method_combo)
@@ -958,7 +957,7 @@ class ObjectRemovalTab(QWidget):
         shrink_grow_layout.addWidget(label, 0, 0)
         
         self.shrink_grow_slider = QSlider(Qt.Horizontal)
-        self.shrink_grow_slider.setRange(-20, 20)
+        self.shrink_grow_slider.setRange(-50, 50)
         self.shrink_grow_slider.setValue(current_grow)
         self.shrink_grow_slider.setToolTip("Shrink (erode) or grow (dilate) the mask before inpainting. This is additive to the same setting on the Segmentation tab.")
         shrink_grow_layout.addWidget(self.shrink_grow_slider, 0, 1)
@@ -982,7 +981,7 @@ class ObjectRemovalTab(QWidget):
         self.removal_crop_checkbox = QCheckBox()
         self.removal_crop_checkbox.setChecked(settings_mgr.get_session_setting("removal_crop", True))
         self.removal_crop_checkbox.setToolTip(
-            "Only process the region around the masked objects, which keeps more detail at high resolutions."
+            "Only process the region around the masked objects. Keeps more detail at high resolutions, but reduces context around the object."
         )
         self.removal_crop_checkbox.stateChanged.connect(
             lambda _: settings_mgr.set_session_setting("removal_crop", self.removal_crop_checkbox.isChecked())
@@ -1006,7 +1005,7 @@ class ObjectRemovalTab(QWidget):
         # Internal Resolution
         params_layout.addWidget(QLabel("Internal Resolution:"), 0, 0)
         self.propainterx_resolution_combo = QComboBox()
-        self.propainterx_resolution_combo.addItems(["352", "480", "720", "1080"])
+        self.propainterx_resolution_combo.addItems(["352", "480", "576", "720", "1080"])
 
         current_resolution = str(settings_mgr.get_session_setting("propainterx_resolution", 480))
         index = self.propainterx_resolution_combo.findText(current_resolution)
@@ -1038,7 +1037,7 @@ class ObjectRemovalTab(QWidget):
         # Internal Resolution
         params_layout.addWidget(QLabel("Internal Resolution:"), row, 0)
         self.minimax_resolution_combo = QComboBox()
-        self.minimax_resolution_combo.addItems(["352", "480", "720", "1080"])
+        self.minimax_resolution_combo.addItems(["352", "480", "576", "720", "1080"])
         
         current_resolution = str(settings_mgr.get_session_setting("minimax_resolution", 480))
         index = self.minimax_resolution_combo.findText(current_resolution)
@@ -2250,6 +2249,15 @@ class MainWindow(QMainWindow):
                 self.segmentation_tab.sam_model_combo.setCurrentText(previous_model)
             return
 
+        if self._switch_segmentation_model(model):
+            settings_mgr = get_settings_manager()
+            settings_mgr.set_session_setting("sam_model", model)
+            settings_mgr.set_app_setting("default_sam_model", model)
+
+    def _switch_segmentation_model(self, model):
+        """Replace the current SAM model, or keep it if the other one can't be loaded.
+        Returns True if the model was replaced."""
+        previous_model = self.sam_manager.loaded_model_name
         progress = QProgressDialog("Loading...", None, 0, 0, self)
         progress.setWindowTitle("Please Wait")
         progress.setModal(True)
@@ -2258,16 +2266,34 @@ class MainWindow(QMainWindow):
 
         try:
             self._replace_segmentation_model(model)
-            settings_mgr = get_settings_manager()
-            settings_mgr.set_session_setting("sam_model", model)
-            settings_mgr.set_app_setting("default_sam_model", model)
+            return True
         except Exception as e:
             self._report_model_error(e)
             if previous_model is not None:
                 self._replace_segmentation_model(previous_model)
                 self.segmentation_tab.sam_model_combo.setCurrentText(previous_model)
+            return False
         finally:
             progress.close()
+
+    def _prepare_session_model(self):
+        """Prepare the SAM model for the footage that was just loaded. If the session uses
+        another model than the loaded one, e.g. in a project saved with it, switch to that one."""
+        loaded_model = self.sam_manager.loaded_model_name
+        model = self.settings_mgr.get_session_setting("sam_model", "Base")
+        if loaded_model is None or model == loaded_model:
+            self.sam_manager.initialize_predictor()
+            return
+        is_known = self.segmentation_tab.sam_model_combo.findText(model) >= 0
+        if is_known and ensure_models(model, parent=self):
+            if self._switch_segmentation_model(model):  # also prepares it for the footage
+                return
+        else:
+            print(f"The {model} model of this session is not available, using {loaded_model}")
+            self.sam_manager.initialize_predictor()
+        # Show the model that is really in use
+        self.settings_mgr.set_session_setting("sam_model", loaded_model)
+        self.segmentation_tab.sam_model_combo.setCurrentText(loaded_model)
 
     def _replace_segmentation_model(self, model):
         """Unload the current SAM model, then load another and prepare it for the current video"""
@@ -2530,8 +2556,11 @@ class MainWindow(QMainWindow):
             self.sam_manager.offload_model_to_cpu()
             QApplication.processEvents()
             try:
-                if self.matany_manager.BACKEND != matting_model: # if the existing matting manager backend is wrong, create a new one
-                    self.matany_manager = matting.create_matting_manager()
+                # The selected model may need another manager. The existing mattes stay valid
+                # until matting starts, e.g. if the model's download is cancelled.
+                propagated = self.matany_manager.propagated
+                self.matany_manager = matting.create_matting_manager()
+                self.matany_manager.propagated = propagated
                 if not self.matany_manager.load_matting_model(parent_window=self): # load matting model
                     print(f"Failed to load { matting_model} model")
                     show_message_dialog(self, title="Error", message=f"The {matting_model} model could not be loaded. See the console for details.", type="warning")
@@ -2586,7 +2615,7 @@ class MainWindow(QMainWindow):
                 # offload sam model
                 self.sam_manager.offload_model_to_cpu()
                 QApplication.processEvents()
-                self.removal_manager.run_object_removal_minimax(self.point_manager.points, parent_window=self)
+                self.removal_manager.run_in_background("minimax", self.point_manager.points, parent_window=self)
             except OSError as e:
                 report_io_error(e, self)
             except Exception as e:
@@ -2606,7 +2635,7 @@ class MainWindow(QMainWindow):
                 # offload sam model
                 self.sam_manager.offload_model_to_cpu()
                 QApplication.processEvents()
-                self.removal_manager.run_object_removal_propainterx(self.point_manager.points, parent_window=self)
+                self.removal_manager.run_in_background("propainterx", self.point_manager.points, parent_window=self)
             except OSError as e:
                 report_io_error(e, self)
             except Exception as e:
@@ -3065,7 +3094,7 @@ class MainWindow(QMainWindow):
                 print(f"Loaded {framecount} frames")
                 
                 # Initialize the predictor
-                self.sam_manager.initialize_predictor()
+                self._prepare_session_model()
 
                 # Enable load model button
                 self.sidebar.segmentation_tab.sam_model_btn.setEnabled(True)
@@ -3103,7 +3132,7 @@ class MainWindow(QMainWindow):
         if framecount is not None and framecount > 0:
             print(f"Loaded {framecount} frames")
             # initialize the predictor
-            self.sam_manager.initialize_predictor()
+            self._prepare_session_model()
             # Enable load model button
             self.sidebar.segmentation_tab.sam_model_btn.setEnabled(True)
             # Update frame slider range
@@ -3167,6 +3196,20 @@ class MainWindow(QMainWindow):
                 show_message_dialog(self, title="Could Not Load Points", type="warning",
                                     message=f"{os.path.basename(file_name)} is not a valid points file.")
                 return
+
+            # Points outside the video can't be tracked, e.g. if they were saved for another one
+            video = core.VideoInfo
+            valid_points = [p for p in points if p['object_id'] >= 0 and 0 <= p['frame'] < video.total_frames
+                            and 0 <= p['x'] < video.width and 0 <= p['y'] < video.height]
+            skipped = len(points) - len(valid_points)
+            if skipped:
+                message = (f"{skipped} of {len(points)} points are outside this video "
+                           f"({video.total_frames} frames, {video.width}x{video.height}). ")
+                message += "They were skipped." if valid_points else "The current points were kept."
+                show_message_dialog(self, title="Load Points", type="warning", message=message)
+                if not valid_points:
+                    return
+            points = valid_points
 
             self.point_manager.points = points
             self.settings_mgr.save_points(points)

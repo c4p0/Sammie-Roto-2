@@ -172,6 +172,11 @@ def make_window(job):
             for key, value in (clip.get("settings") or {}).items():
                 self.settings_mgr.set_session_setting(key, value)
 
+        def _prepare_session_model(self):
+            # The settings of the clip go over the ones of the session, also to choose the model
+            self._apply_settings(self.clips[self.index])
+            super()._prepare_session_model()
+
         def _load_clip(self, clip):
             """Returns True if the clip was loaded."""
             if clip["input"].lower().endswith(".sammie"):
@@ -182,13 +187,8 @@ def make_window(job):
                 self.resume_prev_session()
             elif not self.load_file(clip["input"]):
                 return False
-            self._apply_settings(clip)
             self.settings_mgr.save_session_settings()
             self.sidebar.load_values_from_settings()
-            model = self.settings_mgr.get_session_setting("sam_model")
-            if model != self.sam_manager.loaded_model_name:
-                self.segmentation_tab.sam_model_combo.setCurrentText(model)
-                self.load_segmentation_model()
             points = [p for p in clip.get("points") or [] if p["frame"] < core.VideoInfo.total_frames]
             if points:
                 self.point_manager.points = points
