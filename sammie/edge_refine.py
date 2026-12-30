@@ -27,6 +27,7 @@ INSTALL_HINT = (
 EDGE_WIDTH = 12  # pixels at each side of the edge, for a short side of 1080
 FEATHER = 4      # pixels to blend at the limits of the band
 TILE = 1024
+WHOLE_SIDE = 1088  # up to here a side is not split, so the 1080 pixels of HD are not done twice
 OVERLAP = 128
 MARGIN = 64
 
@@ -45,11 +46,11 @@ def uncertain_band(alpha, width):
     return band
 
 
-def _starts(begin, end):
-    """Start of each tile, to cover from begin to end"""
-    if end - begin <= TILE:
-        return [begin]
-    return sorted({*range(begin, end - TILE, TILE - OVERLAP), end - TILE})
+def _spans(begin, end):
+    """Start and end of each tile, to cover from begin to end"""
+    if end - begin <= WHOLE_SIDE:
+        return [(begin, end)]
+    return [(start, start + TILE) for start in sorted({*range(begin, end - TILE, TILE - OVERLAP), end - TILE})]
 
 
 def find_tiles(band):
@@ -60,7 +61,7 @@ def find_tiles(band):
         return []
     y0, y1 = max(0, ys[0] - MARGIN), min(height, ys[-1] + MARGIN + 1)
     x0, x1 = max(0, xs[0] - MARGIN), min(width, xs[-1] + MARGIN + 1)
-    tiles = [(y, min(y + TILE, y1), x, min(x + TILE, x1)) for y in _starts(y0, y1) for x in _starts(x0, x1)]
+    tiles = [(*y, *x) for y in _spans(y0, y1) for x in _spans(x0, x1)]
     return [t for t in tiles if band[t[0]:t[1], t[2]:t[3]].any()]
 
 
