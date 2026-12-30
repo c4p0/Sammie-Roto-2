@@ -87,7 +87,7 @@ It needs the same optional install as text search. **Refine Edges**, in the Matt
 
 - With 1080p video it cleaned the edges in most of the clips tested, above all with a segmentation Shrink/Grow of 18. In 4K the difference was hard to see.
 - It is slow: matting takes several times longer.
-- It only changes the area around the edge, so it does not recover loose hair that the matte is missing. It can also fill small gaps between hairs. For loose hair, VideoMaMa with a Shrink/Grow of 0 gives better results.
+- It only changes the area around the edge, so it does not recover loose hair that the matte is missing. It can also erase thin strands that the matte had, or fill small gaps between hairs. For loose hair, VideoMaMa with a Shrink/Grow of 0 gives better results.
 
 ### Run without the interface (optional)
 `python -m sammie.headless job.json` runs one clip from start to finish: it loads a video or project, selects the objects by text (or uses the points saved in the project), tracks, mattes, and exports a PNG sequence. It does not touch the session of the application. The job is described at the start of [sammie/headless.py](sammie/headless.py).

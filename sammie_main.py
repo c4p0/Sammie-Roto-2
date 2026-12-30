@@ -535,7 +535,7 @@ class MattingTab(QWidget):
         self.refine_edges_checkbox.setToolTip(
             "Refine the edges of the finished mattes with ViTMatte.\n"
             "It takes longer, and helps most with 1080p video.\n"
-            "It does not recover loose hair that the matte is missing: use VideoMaMa for that.")
+            "Do not use it with loose hair, because it can erase thin strands: use VideoMaMa for that.")
 
         # Connect to save settings when changed
         self.matany_model_combo.currentTextChanged.connect(self._save_model_setting)
