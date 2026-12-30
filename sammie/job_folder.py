@@ -156,6 +156,7 @@ class JobFolder:
         self.incoming_dir = self.root / "incoming"
         self.workers_dir = self.root / "workers"
         self.paused_file = self.root / "paused"
+        self.unreadable: dict[str, str] = {}  # Jobs that jobs() left out, with the reason
         self._infos: dict[str, dict[str, object]] = {}  # What never changes is only read once
         self._finished: dict[tuple[str, int], dict[str, object]] = {}
         try:
@@ -219,14 +220,14 @@ class JobFolder:
             return None
         info = self._infos.get(job_id) or read_json(path / "job.json")
         name = info.get("input")
-        if not isinstance(name, str) or Path(name).name != name or "\\" in name:
+        if not isinstance(name, str) or Path(name).name != name or name == ".." or "\\" in name or "\0" in name:
             return None
         self._infos[job_id] = info
         try:
             names = {entry.name for entry in os.scandir(path)}
         except (FileNotFoundError, NotADirectoryError):
             return None
-        claims = sorted(int(n[6:]) for n in names if n.startswith("claim-") and n[6:].isdigit())
+        claims = sorted(int(n[6:]) for n in names if n.startswith("claim-") and n[6:].isdecimal())
         last = claims[-1] if claims else 0
         job = Job(job_id, path, info, last, cancel=f"cancel-{last}" in names, retry=f"retry-{last}" in names)
         if last:
@@ -253,9 +254,22 @@ class JobFolder:
         return status
 
     def jobs(self) -> list[Job]:
-        """Every job, in the order in which they are rendered."""
-        jobs = [self.read(entry.name) for entry in os.scandir(self.jobs_dir) if not entry.name.startswith(".")]
-        return sorted((job for job in jobs if job is not None), key=lambda job: (-job.priority, job.id))
+        """Every job, in the order in which they are rendered. One that cannot be read does not stop the others."""
+        jobs, unreadable = [], {}
+        for entry in os.scandir(self.jobs_dir):
+            if entry.name.startswith("."):
+                continue
+            try:
+                job = self.read(entry.name)
+            except OSError as exc:
+                if not self.reachable:
+                    raise
+                unreadable[entry.name] = str(exc)
+                continue
+            if job is not None:
+                jobs.append(job)
+        self.unreadable = unreadable
+        return sorted(jobs, key=lambda job: (-job.priority, job.id))
 
     def workers(self) -> list[dict[str, object]]:
         workers = [read_json(path) for path in sorted(self.workers_dir.glob("*.json"))]
@@ -304,13 +318,20 @@ class JobFolder:
             if not self.reachable:
                 raise
             return None  # it was deleted
-        write_json(path / "status.json", status)
+        try:
+            write_json(path / "status.json", status)
+        except OSError:
+            try:
+                path.rmdir()  # so that it does not look like a machine that died
+            except OSError:
+                pass
+            raise
         return path
 
     def is_last_claim(self, claim: Path) -> bool:
         """False if another machine took the job because this one was silent for too long."""
         numbers = [int(entry.name[6:]) for entry in os.scandir(claim.parent)
-                   if entry.name.startswith("claim-") and entry.name[6:].isdigit()]
+                   if entry.name.startswith("claim-") and entry.name[6:].isdecimal()]
         return max(numbers, default=0) == int(claim.name[6:])
 
 
