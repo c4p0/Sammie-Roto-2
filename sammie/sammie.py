@@ -233,7 +233,7 @@ class SamManager(core.CallbackMixin):
         else:
             mask_inputs.pop(frame_number, None)
 
-    def segment_image(self, frame_number, object_id, input_points, input_labels):
+    def segment_image(self, frame_number, object_id, input_points, input_labels, input_box=None):
         extension = core.get_frame_extension()
         frame_filename = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
         if os.path.exists(frame_filename):
@@ -247,6 +247,7 @@ class SamManager(core.CallbackMixin):
                 points=input_points,
                 labels=input_labels,
                 clear_old_points=True,
+                box=input_box,
             )
             # Save the segmentation mask for the object we actually edited.
             for i, out_obj_id in enumerate(out_obj_ids):
@@ -263,6 +264,41 @@ class SamManager(core.CallbackMixin):
 
     def preview_point(self, frame_number, object_id, all_points, preview_x, preview_y, is_positive):
         """Run a preview using the video predictor, then revert the state."""
+        existing = [p for p in all_points
+                    if p['frame'] == frame_number and p['object_id'] == object_id]
+
+        # Build preview point set
+        preview_points = np.array([[p['x'], p['y']] for p in existing] + [[preview_x, preview_y]], dtype=np.float32)
+        preview_labels = np.array([1 if p['positive'] else 0 for p in existing] + [1 if is_positive else 0], dtype=np.int32)
+        return self._preview_prompts(frame_number, object_id, preview_points, preview_labels, core.points_box(existing))
+
+    def find_point_in_box(self, frame_number, object_id, all_points, box):
+        """A point (x, y) inside the object that a box selects: the one furthest from its edges.
+        It is the centre of the box if nothing is found."""
+        existing = [p for p in all_points
+                    if p['frame'] == frame_number and p['object_id'] == object_id]
+        points = np.array([[p['x'], p['y']] for p in existing], dtype=np.float32) if existing else None
+        labels = np.array([1 if p['positive'] else 0 for p in existing], dtype=np.int32) if existing else None
+        mask = self._preview_prompts(frame_number, object_id, points, labels, box)
+
+        x0, y0, x1, y1 = box
+        x, y = (x0 + x1) // 2, (y0 + y1) // 2
+        if mask is not None:
+            inside = mask[y0:y1 + 1, x0:x1 + 1]
+            if inside.any():
+                # The border of zeros makes the edges of the box count as edges of the object
+                distance = cv2.distanceTransform(cv2.copyMakeBorder(inside, 1, 1, 1, 1, cv2.BORDER_CONSTANT), cv2.DIST_L2, 5)
+                row, column = np.unravel_index(int(distance.argmax()), distance.shape)
+                x, y = x0 + int(column) - 1, y0 + int(row) - 1
+
+        # The points of an object are told apart by their position
+        used = {(p['x'], p['y']) for p in existing}
+        while (x, y) in used and x < x1:
+            x += 1
+        return x, y
+
+    def _preview_prompts(self, frame_number, object_id, points, labels, box):
+        """Mask for these prompts, or None. The state is left as it was."""
         if self.predictor is None or self.inference_state is None:
             return None
 
@@ -271,21 +307,14 @@ class SamManager(core.CallbackMixin):
         try:
             self._clear_frame_if_tracked(object_id, frame_number)
 
-            existing = [p for p in all_points
-                        if p['frame'] == frame_number and p['object_id'] == object_id]
-
-            # Build preview point set
-            preview_points = np.array([[p['x'], p['y']] for p in existing] + [[preview_x, preview_y]], dtype=np.float32)
-            preview_labels = np.array([1 if p['positive'] else 0 for p in existing] + [1 if is_positive else 0], dtype=np.int32)
-
-            # run with preview point
             _, out_obj_ids, out_mask_logits = self.predictor.add_new_points_or_box(
                 inference_state=self.inference_state,
                 frame_idx=frame_number,
                 obj_id=object_id,
-                points=preview_points,
-                labels=preview_labels,
+                points=points,
+                labels=labels,
                 clear_old_points=True,
+                box=box,
             )
 
             # Capture the preview mask
@@ -321,10 +350,8 @@ class SamManager(core.CallbackMixin):
 
             frame_object_ids = {p['object_id'] for p in frame_points}
             for object_id in frame_object_ids:
-                filtered_points = [
-                    (p['x'], p['y'], p['positive'])
-                    for p in frame_points if p['object_id'] == object_id
-                ]
+                object_points = [p for p in frame_points if p['object_id'] == object_id]
+                filtered_points = [(p['x'], p['y'], p['positive']) for p in object_points]
                 out_obj_ids, out_mask_logits = [], []  # guards the save loop below if every add fails
                 for i in range(1, len(filtered_points) + 1):
                     # Replay one click at a time, in the order they were made - matches
@@ -344,7 +371,8 @@ class SamManager(core.CallbackMixin):
                             obj_id=object_id,
                             points=input_points,
                             labels=input_labels,
-                            clear_old_points=True
+                            clear_old_points=True,
+                            box=core.points_box(object_points[:i]),
                         )
                     except Exception as e:
                         print(f"Error during prediction for frame {frame_number}, object {object_id}, point {i}: {e}")
@@ -1053,6 +1081,9 @@ def draw_points(image, frame_number, points, highlighted_points=None):
         is_highlighted = (point['frame'], point['x'], point['y']) in highlighted_set
         center = (point['x'], point['y'])
         point_color = (0, 255, 0) if point['positive'] else (255, 0, 0)
+        if point.get('box'):
+            x0, y0, x1, y1 = (int(value) for value in point['box'])
+            cv2.rectangle(image, (x0, y0), (x1, y1), (0, 128, 255) if is_highlighted else (255, 255, 0), 2)
         if is_highlighted:
             cv2.circle(image, center, 9, (0, 128, 255), 3)
         cv2.circle(image, center, 5, (255, 255, 0), 2)

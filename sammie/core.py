@@ -192,10 +192,20 @@ class CallbackMixin:
                 print(f"Callback error: {e}")
 
 
+def points_box(points):
+    """The most recent box among the points of one object on one frame, or None"""
+    box = None
+    for point in points:
+        box = point.get('box') or box
+    return box
+
+
 class PointManager(CallbackMixin):
     def __init__(self):
         super().__init__()
-        self.points = []  # List of dicts: {'frame': int, 'object_id': int, 'positive': bool, 'x': int, 'y': int}
+        # List of dicts: {'frame': int, 'object_id': int, 'positive': bool, 'x': int, 'y': int}
+        # A point that was added by drawing a box also has 'box': [x0, y0, x1, y1]
+        self.points = []
 
     def _notify(self, action, **kwargs):
         """Notify callbacks of changes. Disk errors are raised, so that the user sees them
@@ -208,9 +218,11 @@ class PointManager(CallbackMixin):
             except Exception as e:
                 print(f"Point callback error: {e}")
 
-    def add_point(self, frame, object_id, positive, x, y):
-        """Add a point"""
+    def add_point(self, frame, object_id, positive, x, y, box=None):
+        """Add a point, optionally with a box around the object"""
         point = {'frame': frame, 'object_id': object_id, 'positive': positive, 'x': x, 'y': y}
+        if box is not None:
+            point['box'] = list(box)
         self.points.append(point)
         settings_mgr = get_settings_manager()
         settings_mgr.save_points(self.points)
@@ -306,6 +318,10 @@ class PointManager(CallbackMixin):
         coordinates = [[p['x'], p['y']] for p in frame_points]
         labels = [1 if p['positive'] else 0 for p in frame_points]
         return coordinates, labels
+
+    def get_box(self, frame, object_id):
+        """Get the box of an object on a frame, or None"""
+        return points_box(p for p in self.points if p['frame'] == frame and p['object_id'] == object_id)
 
     def get_points_for_frame(self, frame):
         """Get all points for a frame"""

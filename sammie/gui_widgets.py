@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QHeaderView, QPushButton, QWidget, QHBoxLayout, QVBoxLayout,
     QDialog, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
     QColorDialog, QSlider, QStyleOptionSlider, QStyle, QMessageBox,
-    QApplication, QLineEdit, QFrame, QTextBrowser
+    QApplication, QLineEdit, QFrame, QTextBrowser, QGraphicsRectItem
 )
 from PySide6.QtGui import (
     QPixmap, QMouseEvent, QWheelEvent, QPainter, QColor, QIcon,
@@ -444,7 +444,7 @@ class PointTable(QTableWidget):
 
         return widget
     
-    def add_point(self, frame, object_id, positive, x, y):
+    def add_point(self, frame, object_id, positive, x, y, box=None):
         """Add a new point to the table"""
         # Check if show_all_points is enabled and if frame matches current_frame
         settings_mgr = get_settings_manager()
@@ -475,6 +475,9 @@ class PointTable(QTableWidget):
             type_item.setIcon(QIcon(":/icons/plus.png"))
         else:
             type_item.setIcon(QIcon(":/icons/minus.png"))
+        if box:
+            type_item.setText("Box")
+            type_item.setToolTip("Point with a box, from ({:.0f}, {:.0f}) to ({:.0f}, {:.0f})".format(*box))
         self.setItem(row_count, 2, type_item)
 
         # Store the boolean value in the item's user data
@@ -681,6 +684,8 @@ class ImageViewer(QGraphicsView):
     
     # Add signal for point clicks
     point_clicked = Signal(int, int, bool)  # x, y coordinates, is_positive
+    # Add signal for boxes, drawn by dragging
+    box_drawn = Signal(int, int, int, int)  # x0, y0, x1, y1
     # Add signal for live preview
     preview_requested = Signal(int, int, bool)  # x, y, is_positive
     preview_cancelled = Signal()
@@ -738,6 +743,19 @@ class ImageViewer(QGraphicsView):
         self._preview_last_pos = None
         self._preview_running = False  # throttle flag
 
+        # Left button: a click adds a point when it is released, dragging draws a box
+        self._press_pos = None  # QPointF in the image while the button is down
+        self._press_point = None  # (x, y, is_positive), or None if it was outside the image
+        self._box_outline = []
+        for color, width in ((Qt.black, 3), (Qt.white, 1)):  # visible on any image
+            item = QGraphicsRectItem()
+            pen = QPen(color, width)
+            pen.setCosmetic(True)  # same width at any zoom
+            item.setPen(pen)
+            item.setZValue(1)
+            item.hide()
+            self.graphics_scene.addItem(item)
+            self._box_outline.append(item)
 
     def load_image(self, image, preserve_zoom=True):
         """Load and display an image from file path"""
@@ -796,6 +814,8 @@ class ImageViewer(QGraphicsView):
 
     def clear_image(self):
         """Clear the currently displayed image and reset viewer state"""
+        self.cancel_drag()
+
         # Clear the pixmap from the graphics item
         self.pixmap_item.setPixmap(QPixmap())
         
@@ -905,6 +925,37 @@ class ImageViewer(QGraphicsView):
                 return
         event.ignore()
 
+    # ==================== BOX SELECTION ====================
+
+    MIN_BOX_SIZE = 8  # screen pixels. A smaller drag is a click where the hand moved
+
+    def _dragged_box(self, pos):
+        """The box from where the button was pressed to pos, inside the image: (x0, y0, x1, y1).
+        None if it is too small, or if a negative point is being added."""
+        if self._press_pos is None or not self.original_pixmap:
+            return None
+        if self._press_point is not None and not self._press_point[2]:
+            return None
+        start, end = self._press_pos, self.mapToScene(pos)
+        right, bottom = self.original_pixmap.width() - 1, self.original_pixmap.height() - 1
+        x0, x1 = sorted(max(0, min(right, int(p.x()))) for p in (start, end))
+        y0, y1 = sorted(max(0, min(bottom, int(p.y()))) for p in (start, end))
+        if min(x1 - x0, y1 - y0) * self.current_scale < self.MIN_BOX_SIZE or min(x1 - x0, y1 - y0) < 2:
+            return None
+        return x0, y0, x1, y1
+
+    def _show_box(self, box):
+        for item in self._box_outline:
+            if box:
+                item.setRect(box[0], box[1], box[2] - box[0], box[3] - box[1])
+            item.setVisible(box is not None)
+
+    def cancel_drag(self):
+        """Forget the click or the box that is being drawn"""
+        self._press_pos = None
+        self._press_point = None
+        self._show_box(None)
+
     # ==================== EVENT HANDLERS ====================
     
     def wheelEvent(self, event: QWheelEvent):
@@ -930,19 +981,28 @@ class ImageViewer(QGraphicsView):
     def mousePressEvent(self, event: QMouseEvent):
         """Handle mouse press events for clicking and panning"""
         if event.button() == Qt.MiddleButton:
+            self.cancel_drag()
             self._is_panning = True
             self._pan_start = event.position().toPoint()
             self.setCursor(Qt.ClosedHandCursor)
             super().mousePressEvent(event)
             return
     
-        if self.point_editing_enabled:
+        if self._press_pos is not None:
+            self.cancel_drag()  # another button cancels the box
+            return
+
+        if self.point_editing_enabled and self.original_pixmap:
             if event.button() == Qt.LeftButton:
                 # Update preview point type in case shift is held
                 self._preview_is_positive = True
 
-                # Left click = positive point
+                # Left click = positive point, dragging = box. It is known when the button is
+                # released. A box can start outside the image, to reach the edge easily.
                 mouse_pos = self.mapToScene(event.position().toPoint())
+                self._press_pos = mouse_pos
+                self._press_point = None
+                self._preview_timer.stop()
                 x, y = int(mouse_pos.x()), int(mouse_pos.y())
                 
                 # Check if click is within image bounds
@@ -954,8 +1014,8 @@ class ImageViewer(QGraphicsView):
                     ctrl_held = event.modifiers() & Qt.ControlModifier
                     is_positive = not bool(ctrl_held)
                     self._preview_is_positive = is_positive
-                    self.point_clicked.emit(x, y, is_positive)
-                    return  # Don't call super() to prevent other handling
+                    self._press_point = (x, y, is_positive)
+                return  # Don't call super() to prevent other handling
             
             elif event.button() == Qt.RightButton:
                 # Update preview point type in case shift is held
@@ -988,6 +1048,12 @@ class ImageViewer(QGraphicsView):
             self.verticalScrollBar().setValue(
                 self.verticalScrollBar().value() - delta.y()
             )
+        elif self._press_pos is not None:
+            self._update_mouse_status(event.position().toPoint())
+            if event.buttons() & Qt.LeftButton:
+                self._show_box(self._dragged_box(event.position().toPoint()))
+            else:
+                self.cancel_drag()  # the release never reached us
         else:
             self._update_mouse_status(event.position().toPoint())
 
@@ -1018,6 +1084,16 @@ class ImageViewer(QGraphicsView):
         if event.button() == Qt.MiddleButton:
             self._is_panning = False
             self.setCursor(Qt.ArrowCursor)
+        elif event.button() == Qt.LeftButton and self._press_pos is not None:
+            box = self._dragged_box(event.position().toPoint())
+            point = self._press_point
+            self.cancel_drag()
+            if self.point_editing_enabled:
+                if box:
+                    self.box_drawn.emit(*box)
+                elif point:
+                    self.point_clicked.emit(*point)
+            return
         
         super().mouseReleaseEvent(event)
 
@@ -1025,6 +1101,10 @@ class ImageViewer(QGraphicsView):
         """Activate or update live preview on Shift/Ctrl press"""
         if event.isAutoRepeat():
             super().keyPressEvent(event)
+            return
+
+        if event.key() == Qt.Key_Escape and self._press_pos is not None:
+            self.cancel_drag()
             return
 
         if event.key() == Qt.Key_Shift:

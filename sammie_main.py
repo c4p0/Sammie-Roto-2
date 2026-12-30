@@ -178,7 +178,7 @@ class SegmentationTab(QWidget):
         self._update_name_display(0)
         
         # Instructions for mouse clicks
-        instructions_label = QLabel("Left-click: Add positive point\nCtrl+Left-click: Add negative point\nRight-click: Add negative point\nHold Shift: Live Preview")
+        instructions_label = QLabel("Left-click: Add positive point\nDrag: Select with a box\nCtrl+Left-click: Add negative point\nRight-click: Add negative point\nHold Shift: Live Preview")
         instructions_label.setStyleSheet("""
             QLabel {
                 background-color: palette(alternate-base);
@@ -1247,6 +1247,7 @@ class MainWindow(QMainWindow):
         """Connect all UI signals"""
         # Connect image viewer point clicks and preview
         self.viewer.point_clicked.connect(self.add_point_from_click)
+        self.viewer.box_drawn.connect(self.add_box)
         self.viewer.preview_requested.connect(self.on_preview_requested)
         self.viewer.preview_cancelled.connect(self.on_preview_cancelled)
 
@@ -1883,7 +1884,7 @@ class MainWindow(QMainWindow):
             point = kwargs['point']
             # Ensure current_frame is up to date before adding point
             self.point_table.set_current_frame(self.frame_slider.value())
-            self.point_table.add_point(point['frame'], point['object_id'], point['positive'], point['x'], point['y'])
+            self.point_table.add_point(point['frame'], point['object_id'], point['positive'], point['x'], point['y'], point.get('box'))
             # Mark tracking as stale (remove checkmarks) but don't clear data
             self.sam_manager.propagated = False
             self._invalidate_deduplication()
@@ -2025,10 +2026,8 @@ class MainWindow(QMainWindow):
         self.point_table.clear_points()
         for point in self.point_manager.points:
             # If show_all_points is disabled, only add points for current frame
-            if not show_all_points and point['frame'] == current_frame:
-                self.point_table.add_point(point['frame'], point['object_id'], point['positive'], point['x'], point['y'])
-            elif show_all_points:
-                self.point_table.add_point(point['frame'], point['object_id'], point['positive'], point['x'], point['y'])
+            if show_all_points or point['frame'] == current_frame:
+                self.point_table.add_point(point['frame'], point['object_id'], point['positive'], point['x'], point['y'], point.get('box'))
 
     def closeEvent(self, event):
         """Clean up on close"""
@@ -2066,10 +2065,25 @@ class MainWindow(QMainWindow):
             self.viewer._preview_pending_pos = (x, y)
             self.viewer._preview_timer.start()
 
-    def _add_point_and_segment(self, frame, object_id, is_positive, x, y, point_type):
+    def add_box(self, x0, y0, x1, y1):
+        """Select the object inside a box that the user drew"""
+        if not self._ensure_segmentation_model():
+            return
+        frame = self.frame_slider.value()
+        object_id = self.sidebar.segmentation_tab.get_selected_object_id()
+        box = (x0, y0, x1, y1)
+        x, y = self.sam_manager.find_point_in_box(frame, object_id, self.point_manager.get_all_points(), box)
+        self._add_point_and_segment(frame, object_id, True, x, y, "box", box=box)
+
+        # If preview is active, refresh it to reflect the box
+        if self.viewer._preview_active:
+            self.viewer._preview_last_pos = None
+            self.viewer._preview_timer.start()
+
+    def _add_point_and_segment(self, frame, object_id, is_positive, x, y, point_type, box=None):
         """Helper method to add point and trigger segmentation"""
         # Add the point (this will trigger point callback but not update image yet)
-        self.point_manager.add_point(frame, object_id, is_positive, x, y)
+        self.point_manager.add_point(frame, object_id, is_positive, x, y, box)
         print(f"Added point: Frame {frame}, Object {object_id}, "
               f"Type: {point_type}, Position: ({x}, {y})")
         
@@ -2077,7 +2091,8 @@ class MainWindow(QMainWindow):
         coordinates, labels = self.point_manager.get_sam2_points(frame, object_id)
         
         # Run segmentation (this will trigger segmentation callback and update image)
-        self.sam_manager.segment_image(frame, object_id, coordinates, labels)  
+        box = self.point_manager.get_box(frame, object_id)
+        self.sam_manager.segment_image(frame, object_id, coordinates, labels, box)
     
     def on_preview_requested(self, x, y, is_positive):
         frame = self.frame_slider.value()
@@ -2113,9 +2128,8 @@ class MainWindow(QMainWindow):
         """Remove last point"""
         removed_point = self.point_manager.remove_last()
         if removed_point:
-            frame, object_id, point_type, x, y = removed_point.values()
-            print(f"Deleted point: Frame {frame}, Object {object_id}, "
-              f"Type: {point_type}, Position: ({x}, {y})")
+            print(f"Deleted point: Frame {removed_point['frame']}, Object {removed_point['object_id']}, "
+                  f"Type: {removed_point['positive']}, Position: ({removed_point['x']}, {removed_point['y']})")
         else:
             print("No points to remove")
 
@@ -3098,9 +3112,12 @@ class MainWindow(QMainWindow):
                 with open(file_name, 'r') as f:
                     points = [
                         {'frame': int(p['frame']), 'object_id': int(p['object_id']), 'positive': bool(p['positive']),
-                         'x': int(p['x']), 'y': int(p['y'])}
+                         'x': int(p['x']), 'y': int(p['y']),
+                         **({'box': [int(value) for value in p['box']]} if p.get('box') else {})}
                         for p in json.load(f)
                     ]
+                if any(len(p.get('box', range(4))) != 4 for p in points):
+                    raise ValueError("a box needs 4 numbers")
             except (OSError, ValueError, TypeError, KeyError) as e:
                 print(f"Error loading points: {e!r}")
                 show_message_dialog(self, title="Could Not Load Points", type="warning",
