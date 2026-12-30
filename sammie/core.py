@@ -216,6 +216,7 @@ class PointManager(CallbackMixin):
         # List of dicts: {'frame': int, 'object_id': int, 'positive': bool, 'x': int, 'y': int}
         # A point that came from a text search also has 'box': [x0, y0, x1, y1]
         self.points = []
+        self.tracked_masks = {}  # (frame, object_id) -> PNG data of the tracked mask that a point replaced
 
     def _notify(self, action, **kwargs):
         """Notify callbacks of changes. Disk errors are raised, so that the user sees them
@@ -233,11 +234,39 @@ class PointManager(CallbackMixin):
         point = {'frame': frame, 'object_id': object_id, 'positive': positive, 'x': x, 'y': y}
         if box is not None:
             point['box'] = list(box)
+        self._keep_tracked_mask(frame, object_id)
         self.points.append(point)
         settings_mgr = get_settings_manager()
         settings_mgr.save_points(self.points)
         self._notify('add', point=point)
         return point
+
+    def _keep_tracked_mask(self, frame, object_id):
+        """Remember the mask that the first point of an object on a frame is about to replace.
+        It can only come from tracking, so replaying the points wouldn't restore it."""
+        if any(p['frame'] == frame and p['object_id'] == object_id for p in self.points):
+            return
+        mask_filename = os.path.join(mask_dir, f"{frame:05d}", matte_filename(object_id))
+        if os.path.exists(mask_filename):
+            with open(mask_filename, 'rb') as f:
+                self.tracked_masks[(frame, object_id)] = f.read()
+
+    def remove_masks_of_points(self, removed_points):
+        """Delete the masks that removed points belonged to. If no points are left for the object
+        on that frame, bring back the tracked mask they had replaced. Masks of other objects on
+        the same frames are kept: replaying the points wouldn't restore tracked ones."""
+        in_use = {(p['frame'], p['object_id']) for p in self.points}
+        for frame, object_id in {(p['frame'], p['object_id']) for p in removed_points}:
+            mask_filename = os.path.join(mask_dir, f"{frame:05d}", matte_filename(object_id))
+            tracked_mask = None
+            if (frame, object_id) not in in_use:
+                tracked_mask = self.tracked_masks.pop((frame, object_id), None)
+            if tracked_mask is not None:
+                os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
+                with open(mask_filename, 'wb') as f:
+                    f.write(tracked_mask)
+            elif os.path.exists(mask_filename):
+                os.remove(mask_filename)
 
     def remove_point(self, frame, object_id, x, y):
         """Remove a specific point"""
@@ -264,9 +293,7 @@ class PointManager(CallbackMixin):
         """Remove last point"""
         if self.points:
             point = self.points.pop()
-            mask_filename = os.path.join(mask_dir, f'{point["frame"]:05d}', f'{point["object_id"]}.png')
-            if os.path.exists(mask_filename):
-                os.remove(mask_filename)
+            self.remove_masks_of_points([point])
             settings_mgr = get_settings_manager()
             settings_mgr.save_points(self.points)
             self._notify('remove_last', point=point)
@@ -289,7 +316,7 @@ class PointManager(CallbackMixin):
         removed_count = before_count - len(self.points)
 
         if removed_count > 0:
-            remove_masks_of_points(points_to_remove)
+            self.remove_masks_of_points(points_to_remove)
             settings_mgr = get_settings_manager()
             settings_mgr.save_points(self.points)
             self._notify('clear_frame', frame=frame, count=removed_count, points=points_to_remove)
@@ -300,6 +327,7 @@ class PointManager(CallbackMixin):
         before_count = len(self.points)
         points_to_remove = [p for p in self.points if p['object_id'] == object_id]
         self.points = [p for p in self.points if p['object_id'] != object_id]
+        self.tracked_masks = {key: mask for key, mask in self.tracked_masks.items() if key[1] != object_id}
         removed_count = before_count - len(self.points)
 
         if removed_count > 0:
@@ -382,15 +410,23 @@ def get_frame_extension():
     return frame_format
 
 
+def read_frame(path):
+    """Read a frame file as RGB. Raises OSError if it is missing or damaged."""
+    image = cv2.imread(path)
+    if image is None:
+        raise OSError(f"Could not read frame {path}. The file is missing or damaged. "
+                      "Load the video again to restore it.")
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
 def load_base_frame(frame_number):
-    """Load the base frame image from disk"""
+    """Load the base frame image from disk. Returns None if it can't be read."""
     extension = get_frame_extension()
     frame_filename = os.path.join(frames_dir, f"{frame_number:05d}.{extension}")
-    if os.path.exists(frame_filename):
-        image = cv2.imread(frame_filename)
-        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    else:
-        print(f"{frame_filename} not found")
+    try:
+        return read_frame(frame_filename)
+    except OSError as e:
+        print(e)
         return None
 
 
@@ -417,15 +453,6 @@ def matte_stem(object_id):
 def matte_filename(object_id):
     """File name of an object's mask/matte: '<id>.png', or 'combined.png' for the combined matte."""
     return f"{matte_stem(object_id)}.png"
-
-
-def remove_masks_of_points(points):
-    """Delete the masks that points belong to. Masks of other objects on the same frames
-    are kept: they may come from tracking, so replaying the points wouldn't restore them."""
-    for frame, object_id in {(p['frame'], p['object_id']) for p in points}:
-        mask_filename = os.path.join(mask_dir, f"{frame:05d}", matte_filename(object_id))
-        if os.path.exists(mask_filename):
-            os.remove(mask_filename)
 
 
 def combined_matte_path(frame_number):
