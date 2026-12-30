@@ -11,7 +11,7 @@ This module contains reusable UI components including:
 - HotkeysHelpDialog: Displays keyboard shortcuts
 - PointTable: Table widget for displaying segmentation points
 - ImageViewer: Custom graphics view for image display with zoom/pan
-- FrameSlider: Custom QSlider with visual in/out point indicators and range highlighting
+- FrameSlider: Custom QSlider with visual in/out point indicators, range highlighting and marked frames
 """
 
 import os
@@ -1134,14 +1134,18 @@ class FrameSlider(QSlider):
     
     Features:
     - Triangular markers for in/out points
+    - Orange ticks on doubtful frames
     - Highlighted range between in/out points
     - Gray/unhighlighted areas outside the range
     """
     
+    DOUBTFUL_COLOR = QColor(255, 140, 0)
+
     def __init__(self, orientation=Qt.Horizontal, parent=None):
         super().__init__(orientation, parent)
         self._in_point = None
         self._out_point = None
+        self._doubtful_frames = []
         
         # Colors for the range highlight
         self._highlight_color = None  # Will use palette highlight color
@@ -1177,6 +1181,11 @@ class FrameSlider(QSlider):
         self._out_point = None
         self.update()
     
+    def set_doubtful_frames(self, frames):
+        """Mark the frames where a mask changes suddenly"""
+        self._doubtful_frames = list(frames)
+        self.update()
+
     def _frame_to_pixel(self, frame):
         """Convert a frame number to pixel position in the groove"""
         if self.maximum() == self.minimum():
@@ -1246,6 +1255,10 @@ class FrameSlider(QSlider):
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing)
             
+            for frame in self._doubtful_frames:
+                x = self._frame_to_pixel(frame)
+                painter.fillRect(QRect(x - 1, self.height() - 5, 3, 5), self.DOUBTFUL_COLOR)
+
             if self._in_point is not None:
                 try:
                     self._draw_marker(painter, self._in_point, is_in_point=True)

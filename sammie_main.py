@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QLineEdit, QMessageBox, QDialog, QProgressDialog
 )
 from PySide6.QtGui import (
-    QAction, QShortcut, QKeySequence, QTextCursor, QIcon, QPixmap, QFont, QDesktopServices
+    QAction, QShortcut, QKeySequence, QTextCursor, QIcon, QPixmap, QFont, QDesktopServices, QPainter
 )
 from PySide6.QtCore import Qt, QTimer, QUrl
 
@@ -32,6 +32,7 @@ from sammie.export_dialog import ExportDialog
 from sammie.settings_dialog import SettingsDialog
 from sammie.settings_manager import get_settings_manager, initialize_settings, ApplicationSettings
 from sammie.model_downloader import ensure_models
+from sammie.doubtful_frames import find_doubtful_frames
 
 # Import GUI widgets
 from sammie.gui_widgets import (
@@ -1631,6 +1632,25 @@ class MainWindow(QMainWindow):
             if button_id == "play_pause":
                 self.play_pause_btn = btn
 
+        # Jump between the doubtful frames
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        font = QFont(self.font())
+        font.setPixelSize(16)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(FrameSlider.DOUBTFUL_COLOR)
+        painter.drawText(pixmap.rect(), Qt.AlignCenter, "!")
+        painter.end()
+        self.doubtful_btn = QPushButton()
+        self.doubtful_btn.setIcon(QIcon(pixmap))
+        self.doubtful_btn.setMaximumWidth(40)
+        self.doubtful_btn.clicked.connect(self.next_doubtful_frame)
+        controls_layout.addWidget(self.doubtful_btn)
+        self._show_doubtful_frames([])
+
         # Add spacing between playback controls and marker buttons
         controls_layout.addSpacing(15)
         
@@ -1915,6 +1935,7 @@ class MainWindow(QMainWindow):
             
         elif action == 'clear_all':
             self.sam_manager.clear_tracking()
+            self._show_doubtful_frames([])
             self._invalidate_deduplication()
             self.matany_manager.propagated = False
             self.removal_manager.propagated = False
@@ -1940,6 +1961,7 @@ class MainWindow(QMainWindow):
                 self.sam_manager.propagated = False
                 self.matany_manager.propagated = False
                 self.removal_manager.propagated = False
+            self._show_doubtful_frames([d for d in self.doubtful_frames if d.object_id != object_id])
             # Rebuild the entire table and update display
             self._refresh_table()
             self._update_current_frame_display()
@@ -2304,6 +2326,7 @@ class MainWindow(QMainWindow):
                 if self.sam_manager.track_objects(parent_window=self) == 0: # if cancelled
                     self.sam_manager.replay_points(self.point_manager.get_all_points())
             self.update_tracking_status()
+            self.update_doubtful_frames()
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
         else:
@@ -2323,6 +2346,7 @@ class MainWindow(QMainWindow):
                 if self.sam_manager.track_forward(parent_window=self, current_frame=current_frame) == 0: # if cancelled
                     self.sam_manager.replay_points(self.point_manager.get_all_points())
             self.update_tracking_status()
+            self.update_doubtful_frames()
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
         else:
@@ -2341,6 +2365,7 @@ class MainWindow(QMainWindow):
                 if self.sam_manager.track_backward(parent_window=self, current_frame=current_frame) == 0: # if cancelled
                     self.sam_manager.replay_points(self.point_manager.get_all_points())
             self.update_tracking_status()
+            self.update_doubtful_frames()
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
         else:
@@ -2386,6 +2411,7 @@ class MainWindow(QMainWindow):
     def clear_tracking_data(self):
         """Clear tracking data"""
         self.sam_manager.clear_tracking()  # This already handles the clearing both propagated and deduplicated
+        self._show_doubtful_frames([])
         self.matany_manager.propagated = False # Clear matting flag
         self._invalidate_deduplication() # Clear deduplication flag and its backup
         self.update_tracking_status()
@@ -2584,6 +2610,53 @@ class MainWindow(QMainWindow):
                     self.removal_manager.propagated = False
                     self.update_removal_status()
             self.update_deduplicate_status()
+
+    def update_doubtful_frames(self):
+        """Look for sudden changes in the tracked masks and mark them on the frame slider"""
+        object_ids = sorted({p['object_id'] for p in self.point_manager.points})
+        try:
+            found = find_doubtful_frames(core.mask_dir, object_ids, 0, core.VideoInfo.total_frames - 1)
+        except Exception as e:  # it is only a help, so it must never spoil the tracking
+            print(f"Could not look for doubtful frames: {e}")
+            found = []
+        self._show_doubtful_frames(found)
+        if found:
+            print(f"The masks change suddenly on these frames, check them: {self._doubtful_frame_numbers()}")
+
+    def _show_doubtful_frames(self, found):
+        """found: list of DoubtfulFrame"""
+        self.doubtful_frames = found
+        frames = self._doubtful_frame_numbers()
+        self.frame_slider.set_doubtful_frames(frames)
+        self.doubtful_btn.setEnabled(bool(frames))
+        self.doubtful_btn.setToolTip(
+            f"Next Doubtful Frame ({len(frames)}): the mask changes suddenly, so tracking may have failed there"
+            if frames else "Next Doubtful Frame: none found. They are searched after tracking")
+
+    def _doubtful_frame_numbers(self):
+        return sorted({d.frame for d in self.doubtful_frames})
+
+    def _goto_doubtful_frame(self, frame):
+        self.frame_slider.setValue(frame)
+        reasons = {"appears": "appears suddenly", "disappears": "disappears suddenly",
+                   "area": "changes size suddenly", "shape": "changes shape suddenly"}
+        for d in self.doubtful_frames:
+            if d.frame == frame:
+                print(f"Frame {frame}: object {d.object_id} {reasons[d.reason]}")
+
+    def next_doubtful_frame(self):
+        """Go to the next doubtful frame. After the last one, back to the first"""
+        frames = self._doubtful_frame_numbers()
+        if frames:
+            current = self.frame_slider.value()
+            self._goto_doubtful_frame(next((f for f in frames if f > current), frames[0]))
+
+    def prev_doubtful_frame(self):
+        """Go to the previous doubtful frame. After the first one, back to the last"""
+        frames = self._doubtful_frame_numbers()
+        if frames:
+            current = self.frame_slider.value()
+            self._goto_doubtful_frame(next((f for f in reversed(frames) if f < current), frames[-1]))
 
     def _invalidate_deduplication(self):
         """The original masks are changing (or gone): the deduplicated flag and its
@@ -2849,6 +2922,8 @@ class MainWindow(QMainWindow):
         self._create_shortcut(".", self.next_frame, "Next Frame")
         self._create_shortcut("PgUp", self.prev_keyframe, "Previous Keyframe")
         self._create_shortcut("PgDown", self.next_keyframe, "Next Keyframe")
+        self._create_shortcut("Shift+PgUp", self.prev_doubtful_frame, "Previous Doubtful Frame")
+        self._create_shortcut("Shift+PgDown", self.next_doubtful_frame, "Next Doubtful Frame")
         self._create_shortcut("Home", self.goto_first_frame, "Go to First Frame")
         self._create_shortcut("End", self.goto_last_frame, "Go to Last Frame")
         self._create_shortcut("Space", self.toggle_play_pause, "Play/Pause")
@@ -2958,6 +3033,7 @@ class MainWindow(QMainWindow):
         self._invalidate_deduplication()
         self.matany_manager.propagated = False
         self.removal_manager.propagated = False
+        self._show_doubtful_frames([])
 
         # Create new session
         self.settings_mgr.create_new_session(file_path)
@@ -3063,6 +3139,8 @@ class MainWindow(QMainWindow):
                 out_point = self.settings_mgr.get_session_setting("out_point")
                 self.frame_slider.set_in_point(in_point)
                 self.frame_slider.set_out_point(out_point)
+
+            self.update_doubtful_frames()
 
             # Load and display the first frame - reset zoom for resumed session
             current_frame = 0
