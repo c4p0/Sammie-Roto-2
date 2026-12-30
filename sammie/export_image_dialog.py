@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 from sammie import sammie
+from sammie.export_workers import get_sequence_offset
 from sammie.gui_widgets import show_message_dialog
 
 
@@ -102,7 +103,8 @@ class ImageExportDialog(QDialog):
                 input_name = os.path.splitext(os.path.basename(input_file))[0]
         
         # Build filename components
-        frame_num = self.frame_number
+        # Keep the numbering of an imported sequence, as the video export does
+        frame_num = self.frame_number + get_sequence_offset(getattr(self.parent_window, 'settings_mgr', None))
         output_type = self.output_type_combo.currentText().lower()
         
         # Add object info if specific object selected
@@ -136,15 +138,14 @@ class ImageExportDialog(QDialog):
     
     def _save_image(self):
         """Save the image using a file dialog"""
-        # Generate default filename (without extension)
+        # Generate default filename
         default_filename = self._get_default_filename()
-        default_path = os.path.join(self._get_default_directory(), default_filename)
+        default_path = os.path.join(self._get_default_directory(), default_filename + ".png")
         
         # Set up file dialog filters based on output type
         if self._is_alpha_mode():
             # Force PNG for alpha modes
             file_filter = "PNG Images (*.png);;All Files (*)"
-            default_path += ".png"
         else:
             # Allow both PNG and JPEG for non-alpha modes
             file_filter = "PNG Images (*.png);;JPEG Images (*.jpg *.jpeg);;All Files (*)"
@@ -170,6 +171,14 @@ class ImageExportDialog(QDialog):
                 else:
                     # Replace extension with PNG
                     output_path = os.path.splitext(output_path)[0] + '.png'
+        elif os.path.splitext(output_path.lower())[1] not in Image.registered_extensions():
+            # No extension, or just a name with a dot in it: use the selected file type
+            output_path += '.jpg' if 'jpg' in selected_filter else '.png'
+            if os.path.exists(output_path):  # the file dialog couldn't check this name
+                reply = QMessageBox.question(self, "Overwrite File", f"{output_path} already exists.\n\nReplace it?",
+                                             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if reply != QMessageBox.Yes:
+                    return
         
 # Export the image
         try:

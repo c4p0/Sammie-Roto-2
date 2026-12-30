@@ -15,7 +15,7 @@ from sammie.core import (VideoInfo, COMBINED_OBJECT_ID, matte_stem, matted_frame
                          list_matte_ids, frames_missing_split_masks)
 from sammie.gui_widgets import show_message_dialog
 from sammie.export_formats import FormatRegistry, ExportSettings
-from sammie.export_workers import VideoExportWorker, SequenceExportWorker, get_sequence_offset, sequence_frame_filename
+from sammie.export_workers import VideoExportWorker, SequenceExportWorker, get_sequence_offset, sequence_frame_filename, export_frame_range
 
 
 class ExportPathManager:
@@ -33,8 +33,12 @@ class ExportPathManager:
         
         # Get in/out points
         total_frames = VideoInfo.total_frames
-        in_point = self.settings_mgr.get_session_setting("in_point", 0)
-        out_point = self.settings_mgr.get_session_setting("out_point", total_frames - 1)
+        in_point = self.settings_mgr.get_session_setting("in_point", None)
+        out_point = self.settings_mgr.get_session_setting("out_point", None)
+        if in_point is None:
+            in_point = 0
+        if out_point is None:
+            out_point = total_frames - 1
         
         # Get timestamp
         now = datetime.datetime.now()
@@ -505,7 +509,8 @@ class ExportDialog(QDialog):
         
         # Create appropriate worker
         if self.current_format.is_sequence:
-            base_filename = os.path.basename(output_paths[0])
+            # The filename template can contain subfolders
+            settings.output_dir, base_filename = os.path.split(output_paths[0])
             self.export_worker = SequenceExportWorker(
                 settings, points, total_frames, base_filename, self.parent_window
             )
@@ -614,6 +619,21 @@ class ExportDialog(QDialog):
         # Check for existing files
         settings = self._build_export_settings()
         output_paths, _ = self._generate_output_paths(settings)
+
+        if not output_paths:
+            show_message_dialog(self, title="Export Error", message="No objects found to export.", type="warning")
+            return False
+
+        # Objects with the same name would overwrite each other's file. Case is ignored
+        # because Windows and macOS don't tell "Arm" and "arm" apart.
+        if len({path.lower() for path in output_paths}) < len(output_paths):
+            show_message_dialog(
+                self, title="Invalid Settings",
+                message="Some objects have the same name, so their files would overwrite each other. "
+                        "Add the {object_id} tag to the filename, or rename the objects.",
+                type="warning"
+            )
+            return False
         
         if self.current_format.is_sequence:
             # For sequences, check if any frame files exist
@@ -678,22 +698,17 @@ class ExportDialog(QDialog):
         total_frames = VideoInfo.total_frames
         
         # Determine frame range
-        if settings.use_inout and settings.in_point is not None and settings.out_point is not None:
-            start_frame = max(0, settings.in_point)
-            end_frame = min(total_frames - 1, settings.out_point)
-        else:
-            start_frame = 0
-            end_frame = total_frames - 1
+        start_frame, end_frame = export_frame_range(settings.use_inout, settings.in_point, settings.out_point, total_frames)
         
         # Check every frame in the range, named exactly as the worker will name them
         # (including the imported sequence's start-frame offset and single-frame naming)
         settings_mgr = getattr(self.parent_window, 'settings_mgr', None)
         offset = get_sequence_offset(settings_mgr)
         ext = self.current_format.file_extension.rsplit('.', 1)[-1]
-        base_filename = os.path.basename(base_path)
+        output_dir, base_filename = os.path.split(base_path)
         for frame_num in range(start_frame, end_frame + 1):
             frame_name = sequence_frame_filename(base_filename, frame_num, ext, total_frames, offset)
-            if os.path.exists(os.path.join(settings.output_dir, frame_name)):
+            if os.path.exists(os.path.join(output_dir, frame_name)):
                 existing_files.append(frame_name)
         
         return existing_files
@@ -734,11 +749,8 @@ class ExportDialog(QDialog):
     def _get_initial_progress_text(self, settings: ExportSettings, output_paths: list) -> str:
         """Get initial progress dialog text"""
         if self.current_format.is_sequence:
-            total_frames = VideoInfo.total_frames
-            if settings.use_inout and settings.in_point is not None and settings.out_point is not None:
-                frame_count = settings.out_point - settings.in_point + 1
-            else:
-                frame_count = total_frames
+            start_frame, end_frame = export_frame_range(settings.use_inout, settings.in_point, settings.out_point, VideoInfo.total_frames)
+            frame_count = end_frame - start_frame + 1
             return f"Exporting {frame_count} {self.current_format.display_name} frames..."
         elif len(output_paths) > 1:
             return f"Exporting {len(output_paths)} videos..."
@@ -764,6 +776,9 @@ class ExportDialog(QDialog):
     
     def _export_finished(self, success, message):
         """Handle export completion"""
+        # Check this first: closing the progress dialog also emits its canceled signal
+        cancelled = bool(self.export_worker and self.export_worker.should_cancel)
+
         if self.progress_dialog:
             self.progress_dialog.close()
             self.progress_dialog = None
@@ -771,7 +786,6 @@ class ExportDialog(QDialog):
         self.export_btn.setEnabled(True)
         
         # Show completion message
-        cancelled = bool(self.export_worker and self.export_worker.should_cancel)
         if success:
             show_message_dialog(self, title="Export Complete", message=message, type="info")
         elif cancelled:
@@ -800,7 +814,7 @@ class ExportDialog(QDialog):
         settings_mgr.set_app_setting('export_use_input_folder', self.use_input_folder_checkbox.isChecked())
         settings_mgr.set_app_setting('export_filename_template', self.filename_template_edit.text())
         settings_mgr.set_app_setting('export_antialias', self.antialias_checkbox.isChecked())
-        settings_mgr.set_app_setting('export_quality', self.quantizer_spin.value())
+        settings_mgr.set_app_setting('export_quantizer', self.quantizer_spin.value())
         settings_mgr.set_app_setting('export_include_original', self.include_original_checkbox.isChecked())
         settings_mgr.set_app_setting('export_multiple', self.export_multiple_checkbox.isChecked())
         settings_mgr.set_app_setting('export_folder_path', self.folder_edit.text())
@@ -840,7 +854,7 @@ class ExportDialog(QDialog):
             settings_mgr.get_app_setting('export_antialias', False)
         )
         self.quantizer_spin.setValue(
-            settings_mgr.get_app_setting('export_quality', 14)
+            settings_mgr.get_app_setting('export_quantizer', 14)
         )
         self.include_original_checkbox.setChecked(
             settings_mgr.get_app_setting('export_include_original', False)
@@ -867,21 +881,20 @@ class ExportDialog(QDialog):
 
     def _get_export_range(self) -> tuple:
         """(start_frame, end_frame) that an export would cover, mirroring the export workers."""
-        total_frames = VideoInfo.total_frames
-        if self.use_inout_checkbox.isChecked() and self.parent_window:
+        in_point = out_point = None
+        if self.parent_window:
             settings_mgr = self.parent_window.settings_mgr
             in_point = settings_mgr.get_session_setting("in_point", None)
             out_point = settings_mgr.get_session_setting("out_point", None)
-            if in_point is not None and out_point is not None:
-                return max(0, in_point), min(total_frames - 1, out_point)
-        return 0, total_frames - 1
+        return export_frame_range(self.use_inout_checkbox.isChecked(), in_point, out_point, VideoInfo.total_frames)
 
     def _get_available_object_ids(self) -> list:
         """
         Object IDs that can be exported for the current output type.
 
         For matting output types, reads from the matting directory on disk so the list
-        reflects what was actually matted. A combined matte shows up as the pseudo object
+        reflects what was actually matted. Mattes left over from objects that no longer
+        have points are not listed, as they can't be rendered. A combined matte shows up as the pseudo object
         COMBINED_OBJECT_ID; since individual objects can be split out of it, the point
         objects are listed as well, except those that can't be split because their
         segmentation mask is missing on some frame of the export range.
@@ -891,7 +904,9 @@ class ExportDialog(QDialog):
         if self.output_type_combo.currentText() not in MATTING_OUTPUT_TYPES:
             return point_ids
 
-        matte_ids = self._get_matting_object_ids()
+        if not point_ids:
+            return []
+        matte_ids = [i for i in self._get_matting_object_ids() if i in point_ids or i == COMBINED_OBJECT_ID]
         if COMBINED_OBJECT_ID not in matte_ids:
             return matte_ids
 
@@ -908,15 +923,11 @@ class ExportDialog(QDialog):
         only hold a subset. With in/out markers enabled, only frames between them
         are considered.
         """
-        in_point = out_point = None
-        if self.use_inout_checkbox.isChecked() and self.parent_window:
-            settings_mgr = self.parent_window.settings_mgr
-            in_point = settings_mgr.get_session_setting("in_point", None)
-            out_point = settings_mgr.get_session_setting("out_point", None)
+        start_frame, end_frame = self._get_export_range()
 
         ids = set()
         for frame_num in matted_frame_numbers():
-            if in_point is not None and out_point is not None and not in_point <= frame_num <= out_point:
+            if not start_frame <= frame_num <= end_frame:
                 continue
             ids.update(list_matte_ids(frame_num))
         return sorted(ids)

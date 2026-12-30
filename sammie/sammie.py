@@ -4,15 +4,15 @@ import os
 import numpy as np
 import shutil
 import re
-import glob
 import zipfile
 import threading
 import queue
 import multiprocessing
 import av
+from fractions import Fraction
 from tqdm import tqdm
 from PySide6.QtGui import QPixmap, QImage
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QEventLoop
 from PySide6.QtWidgets import QProgressDialog, QApplication, QMessageBox
 from sam2.build_sam import build_sam2_video_predictor
 from sammie import core
@@ -37,6 +37,11 @@ class SamManager(core.CallbackMixin):
         self.inference_state = None
         self.propagated = False  # whether we have propagated the masks
         self.deduplicated = False  # whether we have deduplicated the masks
+
+    @property
+    def ready(self):
+        """True if a model is loaded and prepared for the current video"""
+        return self.predictor is not None and self.inference_state is not None
 
     def load_segmentation_model(self, model=None, parent_window=None):
         if model is None:
@@ -73,7 +78,9 @@ class SamManager(core.CallbackMixin):
 
     def unload_segmentation_model(self):
         """Unload the SAM model and clear cache"""
+        self.close_frame_loader()
         self.predictor = None
+        self.loaded_model_name = None
         self.inference_state = None
         core.DeviceManager.clear_cache()
         print("Unloaded Segmentation model")
@@ -97,7 +104,18 @@ class SamManager(core.CallbackMixin):
         if self.predictor is not None:
             self.predictor.to(device)
 
+    def close_frame_loader(self):
+        """Stop background frame reads. Call before frame files are replaced."""
+        if self.inference_state is not None:
+            close = getattr(self.inference_state["images"], "close", None)
+            if close is not None:
+                close()
+
     def initialize_predictor(self):
+        self.close_frame_loader()
+        self.inference_state = None
+        if self.predictor is None:
+            return  # no model, e.g. its download was cancelled; loading one calls this again
         self.inference_state = self.predictor.init_state(
             video_path=core.frames_dir, async_loading_frames=True, offload_video_to_cpu=True
         )
@@ -238,7 +256,7 @@ class SamManager(core.CallbackMixin):
                 mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
                 mask = (mask * 255).astype(np.uint8)
                 os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                cv2.imwrite(mask_filename, mask)
+                core.imwrite(mask_filename, mask)
 
             # Notify that segmentation is complete
             self._notify('segmentation_complete', frame=frame_number, object_id=object_id, out_obj_ids=out_obj_ids)
@@ -289,6 +307,10 @@ class SamManager(core.CallbackMixin):
 
     def replay_points(self, points_list):
         """Replay all points incrementally to rebuild masks."""
+        if not self.ready:
+            print("The masks can't be rebuilt because no segmentation model is loaded")
+            self._notify('replay_complete')
+            return
         frame_count = core.VideoInfo.total_frames
         self.predictor.reset_state(self.inference_state)
 
@@ -337,12 +359,24 @@ class SamManager(core.CallbackMixin):
                     mask = (mask * 255).astype(np.uint8)
                     try:
                         os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                        cv2.imwrite(mask_filename, mask)
+                        core.imwrite(mask_filename, mask)
+                    except OSError:
+                        raise  # disk/permission problem: surface it, don't leave stale masks silently
                     except Exception as e:
                         print(f"Error saving mask for frame {frame_number}, object {out_obj_id}: {e}")
 
         self._notify('replay_complete')
 
+    def replay_points_if_needed(self, points_list):
+        """Replay the points if the predictor doesn't know all of them, which is the case
+        after resuming a session, loading a project or changing the model."""
+        obj_id_to_idx = self.inference_state["obj_id_to_idx"]
+        point_inputs = self.inference_state["point_inputs_per_obj"]
+        for point in points_list:
+            obj_idx = obj_id_to_idx.get(point['object_id'])
+            if obj_idx is None or point['frame'] not in point_inputs[obj_idx]:
+                self.replay_points(points_list)
+                return
 
     def _propagate(self, parent_window, start_frame_idx, max_frame_num_to_track, reverse=False,
                     show_progress=True):
@@ -376,33 +410,41 @@ class SamManager(core.CallbackMixin):
         last_frame_idx = None
         cancelled = False
 
-        for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
-                self.inference_state, start_frame_idx=start_frame_idx,
-                max_frame_num_to_track=max_frame_num_to_track, reverse=reverse):
-            for i, out_obj_id in enumerate(out_obj_ids):
-                mask_filename = os.path.join(core.mask_dir, f"{out_frame_idx:05d}", f"{out_obj_id}.png")
-                mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
-                mask = (mask * 255).astype(np.uint8)
-                os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                cv2.imwrite(mask_filename, mask)
+        try:
+            for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
+                    self.inference_state, start_frame_idx=start_frame_idx,
+                    max_frame_num_to_track=max_frame_num_to_track, reverse=reverse):
+                for i, out_obj_id in enumerate(out_obj_ids):
+                    mask_filename = os.path.join(core.mask_dir, f"{out_frame_idx:05d}", f"{out_obj_id}.png")
+                    mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
+                    mask = (mask * 255).astype(np.uint8)
+                    os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
+                    core.imwrite(mask_filename, mask)
 
-            last_frame_idx = out_frame_idx
+                last_frame_idx = out_frame_idx
 
+                if progress_dialog is not None:
+                    frames_processed = abs(out_frame_idx - start_frame_idx) + 1
+                    progress_dialog.setValue(int(frames_processed * 100 / total_frames))
+
+                # Update display at the specified frequency (always update for quick, dialog-less steps)
+                if not show_progress or out_frame_idx % display_update_frequency == 0:
+                    try:
+                        parent_window.frame_slider.setValue(out_frame_idx)
+                    except Exception as e:
+                        print(f"Error updating display: {e}")
+
+                # Without a dialog to block the window, a click handled here would start another
+                # step inside this one. Leave it in the queue until this step is finished.
+                QApplication.processEvents(QEventLoop.AllEvents if show_progress
+                                           else QEventLoop.ExcludeUserInputEvents)
+                if progress_dialog is not None and progress_dialog.wasCanceled():
+                    cancelled = True
+                    break
+        except BaseException:
             if progress_dialog is not None:
-                frames_processed = abs(out_frame_idx - start_frame_idx) + 1
-                progress_dialog.setValue(int(frames_processed * 100 / total_frames))
-
-            # Update display at the specified frequency (always update for quick, dialog-less steps)
-            if not show_progress or out_frame_idx % display_update_frequency == 0:
-                try:
-                    parent_window.frame_slider.setValue(out_frame_idx)
-                except Exception as e:
-                    print(f"Error updating display: {e}")
-
-            QApplication.processEvents()
-            if progress_dialog is not None and progress_dialog.wasCanceled():
-                cancelled = True
-                break
+                progress_dialog.close()  # it is modal, so it would block the main window
+            raise
 
         if progress_dialog is not None:
             if cancelled:
@@ -414,7 +456,8 @@ class SamManager(core.CallbackMixin):
         if last_frame_idx is not None:
             try:
                 parent_window.frame_slider.setValue(last_frame_idx)
-                QApplication.processEvents()
+                QApplication.processEvents(QEventLoop.AllEvents if show_progress
+                                           else QEventLoop.ExcludeUserInputEvents)
             except Exception as e:
                 print(f"Error updating display: {e}")
 
@@ -519,7 +562,8 @@ class SamManager(core.CallbackMixin):
         if os.path.exists(core.mask_dir):
             shutil.rmtree(core.mask_dir)
         os.makedirs(core.mask_dir)
-        self.predictor.reset_state(self.inference_state)
+        if self.ready:
+            self.predictor.reset_state(self.inference_state)
         core.DeviceManager.clear_cache()
         if self.propagated:
             print("Tracking data cleared")
@@ -594,9 +638,13 @@ def load_removal_frame(frame_number):
     Load the object removal frame image from disk.
     If the frame does not exist, load the base frame instead.
     """
-    frame_filename = os.path.join(core.removal_dir, f"{frame_number:05d}.png")
+    # Removal results are written with the session's frame extension (see removal.py)
+    frame_filename = os.path.join(core.removal_dir, f"{frame_number:05d}.{core.get_frame_extension()}")
     if os.path.exists(frame_filename):
         image = cv2.imread(frame_filename)
+        if image is None:
+            print(f"Could not read {frame_filename}. The file is damaged. Run object removal again.")
+            return None
         return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     else:
         return core.load_base_frame(frame_number)
@@ -694,14 +742,6 @@ def _split_combined_matte(
     return (alpha * gate).astype(np.uint8)
 
 
-def _read_segmentation(frame_number, object_id):
-    """Segmentation mask of one object on one frame, or None if its file is missing/unreadable."""
-    path = os.path.join(core.mask_dir, f"{frame_number:05d}", core.matte_filename(object_id))
-    if not os.path.exists(path):
-        return None
-    return cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-
-
 def _get_matting_display_mask(frame_number, points, object_id_filter):
     """
     Like _get_display_mask for the matting folder, with one addition: if a real
@@ -721,24 +761,22 @@ def _get_matting_display_mask(frame_number, points, object_id_filter):
 
     # The object's own segmentation mask is required. load_masks_for_frame() would
     # substitute a blank mask for a missing file and the split would silently come out
-    # empty, so read the files directly and give up if the target's mask is missing.
+    # empty, so check the target's file directly and give up if it is missing.
     # (The export dialog hides objects that fail this check; see
     # core.frames_missing_split_masks.) Missing masks of *other* objects only mean
-    # there is nothing to exclude for them.
+    # there is nothing to exclude for them (they load as blank masks).
     combined = cv2.imread(core.combined_matte_path(frame_number), cv2.IMREAD_GRAYSCALE)
-    target = _read_segmentation(frame_number, object_id_filter)
-    if combined is None or target is None:
+    target_path = os.path.join(core.mask_dir, f"{frame_number:05d}", core.matte_filename(object_id_filter))
+    if combined is None or not os.path.exists(target_path):
         return None
 
-    other_ids = {p['object_id'] for p in points if 'object_id' in p} - {object_id_filter}
-    others = []
-    for other_id in other_ids:
-        other = _read_segmentation(frame_number, other_id)
-        if other is not None:
-            others.append(core.apply_mask_postprocessing(other))
+    # Postprocess the objects the same way the segmentation views do (including gap closing)
+    object_ids = {p['object_id'] for p in points if 'object_id' in p} | {object_id_filter}
+    masks = core.load_postprocessed_masks_for_frame(frame_number, object_ids, return_combined=False)
+    others = [mask for object_id, mask in masks.items() if object_id != object_id_filter]
     return _split_combined_matte(
         core.apply_matany_postprocessing(combined),
-        core.apply_mask_postprocessing(target),
+        masks[object_id_filter],
         others,
     )
 
@@ -770,6 +808,14 @@ def _composite_bgcolor(image, mask, bgcolor):
 def _composite_alpha(image, mask):
     """Merge `image` (RGB) and `mask` (single-channel, 0-255) into an RGBA image."""
     return cv2.merge([image[:, :, 0], image[:, :, 1], image[:, :, 2], mask])
+
+
+def _empty_matte(return_numpy):
+    """Matte views without any mask: nothing to export, but show a black image,
+    or the viewer would keep the previous one"""
+    if return_numpy:
+        return None
+    return _convert_to_qpixmap(np.zeros((core.VideoInfo.height, core.VideoInfo.width), np.uint8))
 
 
 def _handle_none_view(frame_number, return_numpy=False):
@@ -808,11 +854,21 @@ def _handle_segmentation_edit_view(frame_number, view_options, points, return_nu
         return _convert_to_qpixmap(image)
 
 
+def _get_segmentation_display_mask(frame_number, points, object_id_filter):
+    """Load and postprocess segmentation masks (including inter-object gap closing)."""
+    object_ids = list(dict.fromkeys(p['object_id'] for p in points if 'object_id' in p))
+    if not object_ids:
+        return None
+    return core.load_postprocessed_masks_for_frame(
+        frame_number, object_ids, return_combined=True, object_id_filter=object_id_filter
+    )
+
+
 def _handle_segmentation_matte_view(frame_number, view_options, points, return_numpy=False, object_id_filter=None):
     """Handle Segmentation-Matte view"""
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.mask_dir, core.apply_mask_postprocessing)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _empty_matte(return_numpy)
 
     mask_3channel = np.stack([mask] * 3, axis=-1)
     mask_3channel = _maybe_antialias_mask(mask_3channel, view_options)
@@ -829,7 +885,7 @@ def _handle_segmentation_bgcolor_view(frame_number, view_options, points, return
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.mask_dir, core.apply_mask_postprocessing)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 
@@ -851,7 +907,7 @@ def _handle_segmentation_alpha_view(frame_number, view_options, points, return_n
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.mask_dir, core.apply_mask_postprocessing)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 
@@ -871,7 +927,7 @@ def _handle_matting_matte_view(frame_number, view_options, points, return_numpy=
     """Handle Matting-Matte view"""
     mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _empty_matte(return_numpy)
 
     mask_3channel = np.stack([mask] * 3, axis=-1)
 
@@ -924,11 +980,9 @@ def _handle_object_removal_view(frame_number, view_options, points, return_numpy
     if image is None:
         return None
 
-    mask = core.load_masks_for_frame(frame_number, points, return_combined=True, object_id_filter=object_id_filter)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
-
-    mask = core.apply_mask_postprocessing(mask)
+        return _convert_to_qpixmap(image) if not return_numpy else None
 
     settings_mgr = get_settings_manager()
     grow = settings_mgr.get_session_setting("inpaint_grow", 0)
@@ -948,24 +1002,23 @@ def draw_masks(image, processed_masks):
     if not processed_masks:
         return image
 
-    combined_colored_mask = np.zeros_like(image, dtype=np.uint8)
-    mask_binary = np.zeros(image.shape[:2], dtype=bool)
+    # One label per pixel (later objects win, as before), coloured through per-channel
+    # lookup tables. Much faster than boolean-indexing the frame once per object.
+    label = np.zeros(image.shape[:2], dtype=np.uint8)
+    luts = np.zeros((3, 256), dtype=np.uint8)
+    for index, (object_id, mask) in enumerate(processed_masks.items(), 1):
+        label[mask > 0] = index
+        luts[:, index] = core.PALETTE[object_id % len(core.PALETTE)]
 
-    for object_id, mask in processed_masks.items():
-        color = np.array(core.PALETTE[object_id % len(core.PALETTE)], dtype=np.uint8)
-        mask_bin = mask > 0
-        mask_binary |= mask_bin
-        combined_colored_mask[mask_bin] = color
-
-    if np.any(mask_binary):
-        overlay = image.copy()
-        overlay[mask_binary] = cv2.addWeighted(
-            image[mask_binary], 0.5,
-            combined_colored_mask[mask_binary], 0.5, 0
-        )
-        return overlay
-    else:
+    union = (label > 0).view(np.uint8)
+    if not union.any():
         return image
+
+    colored = cv2.merge([cv2.LUT(label, luts[channel]) for channel in range(3)])
+    blended = cv2.addWeighted(image, 0.5, colored, 0.5, 0)
+    overlay = image.copy()
+    cv2.copyTo(blended, union, overlay)
+    return overlay
     
 
 def draw_removal_overlay(image, mask):
@@ -1012,20 +1065,24 @@ def draw_points(image, frame_number, points, highlighted_points=None):
 
 def apply_postprocessing_to_display(image, frame_number, points, view_options, object_id_filter=None, preview_mask=None, preview_object_id=None):
     """Apply postprocessing to masks and draw them on the image for display"""
+    settings_mgr = get_settings_manager()
+    close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
+    load_filter = None if (close_gaps > 0 and object_id_filter is not None) else object_id_filter
     raw_masks = core.load_masks_for_frame(
-        frame_number, points, return_combined=False, object_id_filter=object_id_filter
+        frame_number, points, return_combined=False, object_id_filter=load_filter
     )
 
-    if raw_masks:
-        processed_masks = {
-            object_id: core.apply_mask_postprocessing(mask) for object_id, mask in raw_masks.items()
-        }
-    else:
-        processed_masks = {}
-
-    # Substitute the preview mask for the selected object if provided
     if preview_mask is not None and preview_object_id is not None:
-        processed_masks[preview_object_id] = core.apply_mask_postprocessing(preview_mask)
+        if load_filter is None or load_filter == preview_object_id:
+            raw_masks[preview_object_id] = preview_mask
+
+    processed_masks = core.apply_multi_mask_postprocessing(raw_masks) if raw_masks else {}
+    if object_id_filter is not None:
+        processed_masks = (
+            {object_id_filter: processed_masks[object_id_filter]}
+            if object_id_filter in processed_masks
+            else {}
+        )
 
     if view_options.get("show_masks", True):
         image = draw_masks(image, processed_masks)
@@ -1058,13 +1115,56 @@ def remove_backup_mattes():
 # Video / image I/O
 # .........................................................................................
 
-def load_video(video_file, parent_window):
-    """Load video and save frames as images using multi-threaded writers"""
+# cv2.rotate codes by number of counterclockwise quarter turns
+ROTATE_CODES = {1: cv2.ROTATE_90_COUNTERCLOCKWISE, 2: cv2.ROTATE_180, 3: cv2.ROTATE_90_CLOCKWISE}
+
+
+def guess_color_space(width, height):
+    """Color space of a video that doesn't specify it. Like most players do, assume BT.709
+    for HD and BT.601 for SD (5 = PAL, 6 = NTSC; both have the same color matrix)."""
+    if width >= 1280 or height > 576:
+        return 1
+    return 5 if height == 576 else 6
+
+
+def _create_staging_dir():
+    """Create an empty folder next to temp_dir where a new session is prepared.
+    The current session stays untouched until _replace_session() is called."""
+    staging_dir = core.temp_dir + ".loading"
+    if os.path.exists(staging_dir):
+        shutil.rmtree(staging_dir)
+    os.makedirs(staging_dir)
+    return staging_dir
+
+
+def _replace_session(staging_dir, before_replace=None):
+    """Replace the current session with the one prepared in staging_dir.
+    before_replace is called first, while the current session still exists."""
+    if before_replace is not None:
+        before_replace()
     if os.path.exists(core.temp_dir):
         shutil.rmtree(core.temp_dir)
-    os.makedirs(core.frames_dir)
-    os.makedirs(core.mask_dir)
-    os.makedirs(core.matting_dir)
+    os.replace(staging_dir, core.temp_dir)
+
+
+def load_video(video_file, parent_window, before_replace=None):
+    """
+    Load video and save frames as images using multi-threaded writers.
+    The current session is only replaced once every frame has been written, so a
+    cancelled or failed import leaves it as it was. before_replace is called just
+    before that. Returns the number of frames, or 0 if the user cancelled.
+    """
+    staging_dir = _create_staging_dir()
+    try:
+        return _load_video(video_file, parent_window, staging_dir, before_replace)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)  # already gone if the import succeeded
+
+
+def _load_video(video_file, parent_window, staging_dir, before_replace):
+    staging_frames = os.path.join(staging_dir, "frames")
+    for folder in ("frames", "masks", "matting"):
+        os.makedirs(os.path.join(staging_dir, folder))
     print(f"Loading video: {video_file}")
 
     progress_dialog = QProgressDialog("Loading video...", "Cancel", 0, 100, parent_window)
@@ -1073,20 +1173,35 @@ def load_video(video_file, parent_window):
     progress_dialog.setAutoClose(True)
     progress_dialog.show()
 
-    container = av.open(video_file)
+    try:
+        container = av.open(video_file)
+    except Exception:
+        progress_dialog.close()
+        raise
+    if not container.streams.video:
+        container.close()
+        progress_dialog.close()
+        raise ValueError(f"No video stream found in {os.path.basename(video_file)}")
     stream = container.streams.video[0]
 
     # Enable threading in the decoder itself for faster demuxing
     stream.thread_type = "AUTO"
 
-    core.VideoInfo.width = stream.width
-    core.VideoInfo.height = stream.height
-    core.VideoInfo.fps = float(stream.average_rate)
+    width, height = stream.width, stream.height
+    rate = stream.average_rate or stream.guessed_rate or stream.base_rate
+    if rate:
+        fps = float(rate)
+    else:
+        fps = 24.0
+        print("Warning: the video does not report a frame rate, using 24 fps")
     # frames may be None for some containers (e.g. MKV), fall back to counting
-    core.VideoInfo.total_frames = stream.frames or 0
-    total_frames = core.VideoInfo.total_frames
-    core.VideoInfo.color_space = src_cs = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
+    total_frames = stream.frames or 0
+    src_cs = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
+    if src_cs == 2:  # unspecified
+        src_cs = guess_color_space(width, height)
+        print(f"The video does not specify its color space, using {'BT.709' if src_cs == 1 else 'BT.601'}")
     src_range = int(stream.codec_context.color_range)  # 1=limited, 2=full
+    pixel_aspect = Fraction(stream.sample_aspect_ratio or 1)  # None or 0 if unspecified
 
     frame_count = 0
     settings_mgr = get_settings_manager()
@@ -1104,11 +1219,13 @@ def load_video(video_file, parent_window):
                 break
             path, frame = item
             try:
-                cv2.imwrite(path, frame)
+                core.imwrite(path, frame)
             except Exception as e:
                 print(f"Error writing {path}: {e}")
+                write_errors.append(str(e))
             save_q.task_done()
 
+    write_errors = []  # filled by writer threads; list.append is thread-safe
     writers = []
     for _ in range(num_workers):
         t = threading.Thread(target=save_worker, daemon=True)
@@ -1116,34 +1233,49 @@ def load_video(video_file, parent_window):
         writers.append(t)
 
     cancelled = False
+    decode_error = None
 
-    with tqdm(total=total_frames or None) as progress:
-        for frame in container.decode(stream):
-            frame_rgb = frame.reformat(
-                format="rgb24",
-                src_colorspace=src_cs,
-                dst_colorspace=1,   # always output BT.709
-                src_color_range=src_range,
-                dst_color_range=2,  # always output full range for PNG
-            ).to_ndarray()
+    try:
+        with tqdm(total=total_frames or None) as progress:
+            for frame in container.decode(stream):
+                frame_rgb = frame.reformat(
+                    format="rgb24",
+                    src_colorspace=src_cs,
+                    dst_colorspace=1,   # always output BT.709
+                    src_color_range=src_range,
+                    dst_color_range=2,  # always output full range for PNG
+                ).to_ndarray()
 
-            # cv2.imwrite expects BGR
-            frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+                # Phones store upright videos sideways, with the rotation as metadata
+                quarter_turns = round(frame.rotation / 90) % 4
+                if quarter_turns:
+                    frame_rgb = cv2.rotate(frame_rgb, ROTATE_CODES[quarter_turns])
+                if frame_count == 0:
+                    height, width = frame_rgb.shape[:2]
+                    if quarter_turns % 2:
+                        pixel_aspect = 1 / pixel_aspect
 
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{frame_format}")
-            save_q.put((frame_filename, frame_bgr))
-            frame_count += 1
-            progress.update(1)
+                # cv2.imwrite expects BGR
+                frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
-            if total_frames:
-                progress_dialog.setValue(frame_count * 100 // total_frames)
-            QApplication.processEvents()
+                frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{frame_format}")
+                save_q.put((frame_filename, frame_bgr))
+                frame_count += 1
+                progress.update(1)
 
-            if progress_dialog.wasCanceled():
-                cancelled = True
-                break
+                if total_frames:
+                    progress_dialog.setValue(frame_count * 100 // total_frames)
+                QApplication.processEvents()
 
-    container.close()
+                if progress_dialog.wasCanceled() or write_errors:
+                    cancelled = True
+                    break
+    except Exception as e:
+        # Corrupt data or a failing decoder: shut the writers down below and clean up
+        decode_error = e
+        cancelled = True
+    finally:
+        container.close()
 
     if cancelled:
         # Drain the queue without processing so workers can be shut down cleanly
@@ -1157,9 +1289,11 @@ def load_video(video_file, parent_window):
             save_q.put(None)
         for t in writers:
             t.join()
-        if os.path.exists(core.temp_dir):
-            shutil.rmtree(core.temp_dir)
         progress_dialog.close()
+        if decode_error is not None:
+            raise decode_error
+        if write_errors:
+            raise IOError(f"Video import aborted, failed to write frames: {write_errors[0]}")
         print("Operation cancelled by user.")
         return 0
 
@@ -1169,70 +1303,70 @@ def load_video(video_file, parent_window):
     for t in writers:
         t.join()
 
+    if write_errors:
+        progress_dialog.close()
+        raise IOError(f"Video import failed, {len(write_errors)} frame(s) not written: {write_errors[0]}")
+
     progress_dialog.setValue(100)
     progress_dialog.close()
 
+    if frame_count == 0:
+        raise ValueError(f"No frames could be read from {os.path.basename(video_file)}")
+
+    _replace_session(staging_dir, before_replace)
+    core.VideoInfo.width = width
+    core.VideoInfo.height = height
+    core.VideoInfo.fps = fps
     core.VideoInfo.total_frames = frame_count
+    core.VideoInfo.color_space = src_cs
+    core.VideoInfo.pixel_aspect = str(pixel_aspect)
     settings_mgr.set_session_setting("sequence_start_frame", 0)  # not an image sequence
     return frame_count
 
 def detect_image_sequence(image_path):
     """
-    Detect if an image is part of a sequence based on common naming patterns.
+    Detect if an image is part of a numbered sequence: files in the same folder with the
+    same extension and the same name apart from the frame number at the end.
+    The name may be just the number ("0001.png"), and the number may be unpadded
+    ("shot.8", "shot.10") or outgrow its padding ("shot_999", "shot_1000").
     Returns (is_sequence, sequence_files, base_name) or (False, [], None).
     base_name is the filename prefix with the trailing frame number removed
     """
-    directory = os.path.dirname(image_path)
-    filename = os.path.basename(image_path)
-    name, ext = os.path.splitext(filename)
+    def split_name(filename):
+        name, ext = os.path.splitext(filename)
+        match = re.match(r'^(.*?)([0-9]+)$', name)
+        # normcase: file names are case-insensitive on Windows
+        return (os.path.normcase(match.group(1)), match.group(2), os.path.normcase(ext)) if match else None
 
-    patterns = [
-        r'^(.+?)(\d{4,})$',
-        r'^(.+?)(\d{3})$',
-        r'^(.+?)(\d{2})$',
-        r'^(.+?)_(\d+)$',
-        r'^(.+?)\-(\d+)$',
-        r'^(.+?)\.(\d+)$',
-    ]
+    directory, filename = os.path.split(image_path)
+    selected = split_name(filename)
+    if selected is None:
+        return False, [], None
+    prefix, number, ext = selected
 
-    for pattern in patterns:
-        match = re.match(pattern, name)
-        if match:
-            base_name = match.group(1)
+    candidates = []  # (digits, filename) of every file that only differs in the number
+    for other in os.listdir(directory or "."):
+        parts = split_name(other)
+        if parts and parts[0] == prefix and parts[2] == ext:
+            candidates.append((parts[1], other))
 
-            if pattern == r'^(.+?)(\d{4,})$':
-                glob_pattern = f"{base_name}*{ext}"
-            elif pattern == r'^(.+?)(\d{3})$':
-                glob_pattern = f"{base_name}???{ext}"
-            elif pattern == r'^(.+?)(\d{2})$':
-                glob_pattern = f"{base_name}??{ext}"
-            else:
-                separator = pattern.split('(\\d+)')[0][-1]
-                glob_pattern = f"{base_name}{separator}*{ext}"
+    # Find the padding, so "shot_1" and "shot_0001" are not mixed. Only a number with
+    # leading zeros shows it; without any, the numbers are unpadded.
+    def is_padded(digits):
+        return len(digits) > 1 and digits[0] == "0"
 
-            search_path = os.path.join(directory, glob_pattern)
-            potential_files = glob.glob(search_path)
+    if is_padded(number):
+        padding = len(number)
+    else:
+        padding = max((len(d) for d, _ in candidates if is_padded(d) and len(d) <= len(number)), default=1)
 
-            sequence_files = []
-            for file_path in potential_files:
-                file_name = os.path.basename(file_path)
-                file_base = os.path.splitext(file_name)[0]
-                if re.match(pattern, file_base):
-                    sequence_files.append(file_path)
+    sequence = [(int(d), name) for d, name in candidates
+                if len(d) == padding or (len(d) > padding and d[0] != "0")]
+    if len(sequence) < 2:
+        return False, [], None
 
-            def natural_sort_key(path):
-                base_name = os.path.splitext(os.path.basename(path))[0]
-                match = re.match(pattern, base_name)
-                if match:
-                    return (match.group(1), int(match.group(2)))
-                return (base_name, 0)
-
-            sequence_files.sort(key=natural_sort_key)
-
-            if len(sequence_files) > 1:
-                return True, sequence_files, base_name
-
-    return False, [], None
+    base_name = os.path.splitext(filename)[0][:-len(number)]
+    return True, [os.path.join(directory, name) for _, name in sorted(sequence)], base_name
 
 
 def get_sequence_start_frame(files):
@@ -1291,6 +1425,27 @@ def detect_exr_aces(header):
     return None
 
 
+def fit_exr_to_display_window(img, header):
+    """
+    Place EXR pixels in the display window (the full frame). Files often store only the
+    area that has content (the data window), which can be smaller than the frame and
+    change on every frame, or extend beyond it (overscan). Missing areas become black.
+    """
+    (data_x, data_y), _ = header["dataWindow"]
+    (min_x, min_y), (max_x, max_y) = header["displayWindow"]
+    width, height = int(max_x - min_x + 1), int(max_y - min_y + 1)
+    x, y = int(data_x - min_x), int(data_y - min_y)
+    h, w = img.shape[:2]
+    if (x, y, w, h) == (0, 0, width, height):
+        return img
+
+    frame = np.zeros((height, width, 3), dtype=img.dtype)
+    x1, y1, x2, y2 = max(x, 0), max(y, 0), min(x + w, width), min(y + h, height)
+    if x2 > x1 and y2 > y1:
+        frame[y1:y2, x1:x2] = img[y1 - y:y2 - y, x1 - x:x2 - x]
+    return frame
+
+
 def read_image(path):
     """
     Read an image as 8-bit BGR, like cv2.imread. EXR files are treated as linear
@@ -1303,7 +1458,8 @@ def read_image(path):
     try:
         import OpenEXR
         with OpenEXR.File(path) as f:
-            aces = detect_exr_aces(f.header())
+            header = f.header()
+            aces = detect_exr_aces(header)
             ch = f.channels()
             if "RGB" in ch or "RGBA" in ch:
                 img = np.asarray(ch["RGB" if "RGB" in ch else "RGBA"].pixels, dtype=np.float32)[..., :3]
@@ -1312,6 +1468,7 @@ def read_image(path):
                 key = "Y" if "Y" in ch else next(iter(ch))
                 gray = np.asarray(ch[key].pixels, dtype=np.float32)
                 img = np.stack([gray, gray, gray], axis=-1)
+            img = fit_exr_to_display_window(img, header)
     except Exception as e:
         print(f"Could not read EXR {path}: {e}")
         return None
@@ -1329,9 +1486,12 @@ def read_image(path):
     return img[..., ::-1].copy()  # RGB -> BGR
 
 
-def load_image_sequence(image_path, parent_window):
+def load_image_sequence(image_path, parent_window, before_replace=None):
     """
     Load an image or image sequence. Detects sequences automatically and prompts user.
+    The current session is only replaced once every image has been imported, so a
+    cancelled or failed import leaves it as it was. before_replace is called just
+    before that. Returns the number of frames, or 0 if cancelled or failed.
     """
     is_sequence, sequence_files, sequence_base_name = detect_image_sequence(image_path)
     files_to_load = [image_path]
@@ -1355,11 +1515,17 @@ def load_image_sequence(image_path, parent_window):
         else:
             return 0
 
-    if os.path.exists(core.temp_dir):
-        shutil.rmtree(core.temp_dir)
-    os.makedirs(core.frames_dir)
-    os.makedirs(core.mask_dir)
-    os.makedirs(core.matting_dir)
+    staging_dir = _create_staging_dir()
+    try:
+        return _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, before_replace)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)  # already gone if the import succeeded
+
+
+def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, before_replace):
+    staging_frames = os.path.join(staging_dir, "frames")
+    for folder in ("frames", "masks", "matting"):
+        os.makedirs(os.path.join(staging_dir, folder))
 
     print(f"Loading {'image sequence' if len(files_to_load) > 1 else 'image'}: {len(files_to_load)} file(s)")
 
@@ -1379,35 +1545,46 @@ def load_image_sequence(image_path, parent_window):
                             message=f"Could not load image: {files_to_load[0]}", type="critical")
         return 0
 
-    core.VideoInfo.height, core.VideoInfo.width = first_image.shape[:2]
-    core.VideoInfo.fps = 24.0
-    core.VideoInfo.total_frames = len(files_to_load)
+    def abort(message):
+        progress_dialog.close()
+        show_message_dialog(parent_window, title="Error", message=message, type="critical")
+        return 0
 
     for frame_count, source_path in enumerate(files_to_load):
         image = read_image(source_path)
+        # Every frame number must exist and share one size: the models and the
+        # exporters index frames 0..N-1 and assume a fixed frame size.
         if image is None:
-            print(f"Warning: Could not load {source_path}, skipping...")
-            continue
+            return abort(f"Could not load image: {source_path}")
+        if image.shape[:2] != first_image.shape[:2]:
+            return abort(
+                f"Image size differs from the first image of the sequence: {source_path} "
+                f"({image.shape[1]}x{image.shape[0]} instead of {first_image.shape[1]}x{first_image.shape[0]})")
 
         source_ext = os.path.splitext(source_path)[1].lower()
         if source_ext in ['.png', '.jpg', '.jpeg']:
-            output_ext = source_ext.lstrip('.')
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{output_ext}")
+            output_ext = 'jpg' if source_ext == '.jpeg' else source_ext.lstrip('.')
+            frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{output_ext}")
             shutil.copy(source_path, frame_filename)
         else:
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{app_frame_format}")
-            cv2.imwrite(frame_filename, image)
+            frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{app_frame_format}")
+            core.imwrite(frame_filename, image)
 
         progress_dialog.setValue((frame_count + 1) * 100 // len(files_to_load))
         QApplication.processEvents()
 
         if progress_dialog.wasCanceled():
-            if os.path.exists(core.temp_dir):
-                shutil.rmtree(core.temp_dir)
             progress_dialog.close()
             return 0
 
     progress_dialog.setValue(100)
+
+    _replace_session(staging_dir, before_replace)
+    core.VideoInfo.height, core.VideoInfo.width = first_image.shape[:2]
+    core.VideoInfo.fps = 24.0
+    core.VideoInfo.color_space = 1  # don't keep the one of a previous video
+    core.VideoInfo.pixel_aspect = "1"
+    core.VideoInfo.total_frames = len(files_to_load)
 
     # Remember the source numbering so sequence exports can start from the same frame number
     settings_mgr.set_session_setting("sequence_start_frame", get_sequence_start_frame(files_to_load))
@@ -1415,7 +1592,10 @@ def load_image_sequence(image_path, parent_window):
     # For an actual multi-file sequence, store a "clean" path (frame number stripped)
     # as video_file_path, so the {input_name} export filename tag doesn't end up
     # with one source frame's number baked into it.
-    clean_base_name = sequence_base_name.rstrip('_-.') if sequence_base_name else sequence_base_name
+    # Files named with just a number ("0001.png") take the name of their folder.
+    clean_base_name = (sequence_base_name or "").rstrip('_-.')
+    if not clean_base_name:
+        clean_base_name = os.path.basename(os.path.dirname(os.path.abspath(files_to_load[0])))
     if len(files_to_load) > 1 and clean_base_name:
         clean_ext = os.path.splitext(files_to_load[0])[1]
         clean_dir = os.path.dirname(files_to_load[0])
@@ -1442,6 +1622,8 @@ def restore_video_info():
         core.VideoInfo.width = width
         core.VideoInfo.height = height
         core.VideoInfo.fps = 24
+        core.VideoInfo.color_space = 1
+        core.VideoInfo.pixel_aspect = "1"
         extension = core.get_frame_extension()
         core.VideoInfo.total_frames = len([f for f in os.listdir(core.frames_dir) if f.endswith(f".{extension}")])
 
@@ -1451,6 +1633,8 @@ def restore_video_info():
             session_height = settings_mgr.get_session_setting("video_height", 0)
             session_fps = settings_mgr.get_session_setting("video_fps", 0)
             session_frames = settings_mgr.get_session_setting("total_frames", 0)
+            core.VideoInfo.color_space = settings_mgr.get_session_setting("color_space", 1)
+            core.VideoInfo.pixel_aspect = settings_mgr.get_session_setting("pixel_aspect", "1")
 
             if session_width > 0 and session_height > 0:
                 core.VideoInfo.width = session_width
@@ -1461,44 +1645,56 @@ def restore_video_info():
                 core.VideoInfo.total_frames = session_frames
 
 
-def load_project(file_name, parent_window):
-    if os.path.exists(core.temp_dir):
-        shutil.rmtree(core.temp_dir)
-    os.makedirs(core.temp_dir, exist_ok=True)
+def load_project(file_name, parent_window, before_replace=None):
+    """Load a .sammie project.
+
+    The archive is validated and extracted into a staging folder first; the
+    current session in temp_dir is only replaced once extraction succeeded,
+    so a corrupt or unreadable project never destroys unsaved work.
+    before_replace is called just before that.
+    """
+    staging_dir = None
     progress = None
 
     try:
         with zipfile.ZipFile(file_name, 'r') as zipf:
+            bad_member = zipf.testzip()
+            if bad_member is not None:
+                raise zipfile.BadZipFile(f"Corrupt entry in project file: {bad_member}")
             file_list = zipf.namelist()
+            if not any(name.startswith("frames/") and not name.endswith("/") for name in file_list):
+                raise ValueError("This is not a Sammie-Roto project, or it contains no frames.")
             total_files = len(file_list)
 
-        if total_files == 0:
-            return True
+            staging_dir = _create_staging_dir()
 
-        progress = QProgressDialog("Extracting files...", "", 0, total_files, parent_window)
-        progress.setWindowTitle("Extracting Backup")
-        progress.setCancelButton(None)
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.show()
-        QApplication.processEvents()
-
-        with zipfile.ZipFile(file_name, 'r') as zipf:
-            for i, file_name in enumerate(file_list):
-                progress.setValue(i)
-                progress.setLabelText(f"Extracting: {os.path.basename(file_name)}")
+            if total_files > 0:
+                progress = QProgressDialog("Extracting files...", "", 0, total_files, parent_window)
+                progress.setWindowTitle("Extracting Backup")
+                progress.setCancelButton(None)
+                progress.setWindowModality(Qt.WindowModal)
+                progress.setMinimumDuration(0)
+                progress.show()
                 QApplication.processEvents()
-                zipf.extract(file_name, core.temp_dir)
 
-        progress.setValue(total_files)
-        progress.setLabelText("Extraction completed!")
-        QApplication.processEvents()
+                for i, member in enumerate(file_list):
+                    progress.setValue(i)
+                    progress.setLabelText(f"Extracting: {os.path.basename(member)}")
+                    QApplication.processEvents()
+                    zipf.extract(member, staging_dir)
+
+                progress.setValue(total_files)
+                progress.setLabelText("Extraction completed!")
+                QApplication.processEvents()
+
+        # Extraction succeeded: swap the staged project in for the current session
+        _replace_session(staging_dir, before_replace)
         return True
 
-    except Exception as e:
-        if progress:
-            progress.close()
-        raise e
+    except Exception:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
     finally:
         if progress:
@@ -1506,6 +1702,12 @@ def load_project(file_name, parent_window):
 
 
 def save_project(file_name, parent_window):
+    """Save the session as a .sammie project. Returns 1, or 0 if the user cancelled.
+
+    The archive is written under a temporary name and only takes the final name once
+    it is complete, so cancelling or an error never damages an existing project.
+    """
+    part_file = file_name + ".part"
     total_files = 0
     all_files = []
 
@@ -1524,13 +1726,9 @@ def save_project(file_name, parent_window):
     QApplication.processEvents()
 
     try:
-        with zipfile.ZipFile(file_name, 'w', zipfile.ZIP_STORED) as zipf:
+        with zipfile.ZipFile(part_file, 'w', zipfile.ZIP_STORED) as zipf:
             for i, (file_path, arcname) in enumerate(all_files):
                 if progress.wasCanceled():
-                    try:
-                        os.remove(file_name)
-                    except Exception:
-                        pass
                     return 0
 
                 progress.setValue(i)
@@ -1538,19 +1736,15 @@ def save_project(file_name, parent_window):
                 QApplication.processEvents()
                 zipf.write(file_path, arcname)
 
+        os.replace(part_file, file_name)
         progress.setValue(total_files)
         QApplication.processEvents()
 
-    except Exception as e:
+    finally:
         progress.close()
         try:
-            os.remove(file_name)
-        except Exception:
+            os.remove(part_file)  # only still there if cancelled or failed
+        except OSError:
             pass
-        raise e
-
-    finally:
-        if not progress.wasCanceled():
-            progress.close()
 
     return 1

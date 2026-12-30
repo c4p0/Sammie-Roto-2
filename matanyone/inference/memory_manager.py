@@ -68,6 +68,7 @@ class MemoryManager:
 
         self.config_stale = True
         self.engaged = False
+        self._smp_cache = {}  # downsampled memory for SMP, valid while the memory key tensor stays the same
 
     def update_config(self, cfg) -> None:
         self.config_stale = True
@@ -106,55 +107,6 @@ class MemoryManager:
                 out = out * uncert_mask
             return out.view(bs, num_objects, C, -1)
 
-    # Dense readout builds an N_memory x HW similarity matrix, which grows with the square of
-    # the resolution (~4 GB per memory frame at 4K). When that does not fit in free VRAM it is
-    # computed in chunks of query positions, as large as fit; every query is independent
-    # (softmax/top-k run over the memory axis), so the result matches up to float rounding.
-    # When it fits, the original single-pass code runs, so results and speed are unchanged.
-    # get_similarity + top-k peak at two N x HW buffers (a_sq and two_ab; measured), in the
-    # matmul dtype: bf16/fp16 under autocast or with 16-bit keys, else fp32.
-    readout_buffers = 2
-    readout_vram_fraction = 0.8  # headroom for the estimate and fragmentation
-
-    def _query_chunk(self, num_memory: int, num_queries: int, device: torch.device,
-                     key_dtype: torch.dtype = torch.float32) -> int:
-        """Most query positions whose similarity fits in free VRAM (all of them if they fit)."""
-        if device.type != 'cuda':
-            return num_queries
-        half = key_dtype in (torch.float16, torch.bfloat16) or (
-            torch.is_autocast_enabled('cuda') and
-            torch.get_autocast_dtype('cuda') in (torch.float16, torch.bfloat16))
-        bytes_per_query = num_memory * self.readout_buffers * (2 if half else 4)
-        free = torch.cuda.mem_get_info(device)[0]
-        free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-        fit = int(free * self.readout_vram_fraction) // bytes_per_query
-        return num_queries if fit >= num_queries else max(1, fit)
-
-    def _chunked_dense_readout(self, memory_key, shrinkage, query_key, selection, uncert_mask, v):
-        """get_similarity -> top-k softmax -> _readout, over chunks of query positions.
-        On out-of-memory the chunk is halved and the same chunk is computed again."""
-        hw = query_key.shape[-1]
-        step = self._query_chunk(memory_key.flatten(start_dim=2).shape[-1], hw, query_key.device,
-                                 memory_key.dtype)
-        flat_uncert = uncert_mask.flatten(start_dim=2) if uncert_mask is not None else None
-        out = []
-        i = 0
-        while i < hw:
-            try:
-                um = flat_uncert[..., i:i + step] if flat_uncert is not None else None
-                similarity = get_similarity(memory_key, shrinkage, query_key[..., i:i + step],
-                                            selection[..., i:i + step], uncert_mask=um)
-                affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
-                del similarity
-                out.append(self._readout(affinity, v, um))
-                del affinity
-                i += step
-            except torch.OutOfMemoryError:
-                if step == 1:
-                    raise
-                step = max(1, step // 2)
-        return torch.cat(out, dim=-1)
-
     def _down(self, x: torch.Tensor, s: int) -> torch.Tensor:
         y = F.avg_pool2d(x.reshape(-1, 1, *x.shape[-2:]), s, s, ceil_mode=True)
         return y.view(*x.shape[:-2], *y.shape[-2:])
@@ -179,8 +131,18 @@ class MemoryManager:
 
     def _sparse_memory_propagation(self, msk_value, memory_key, shrinkage, query_key, selection, pix_feat,
                                    last_pix_feat, last_pred_mask, last_msk_value, network: MatAnyone,
-                                   h: int, w: int) -> torch.Tensor:
+                                   h: int, w: int, objects=()) -> torch.Tensor:
         """Returns the memory readout (1 x num_objects x CV x h x w)."""
+        # The memory store replaces its tensors whenever the memory changes (every mem_every frames):
+        # until then, reuse the downsampled memory of the previous frames
+        if self._smp_cache.get('src') is not memory_key or self._smp_cache.get('objects') != tuple(objects):
+            self._smp_cache = {'src': memory_key, 'objects': tuple(objects)}
+
+        def down_memory(x, T, s, name):
+            if (name, s) not in self._smp_cache:
+                self._smp_cache[name, s] = self._down_memory(x, T, s)
+            return self._smp_cache[name, s]
+
         assert query_key.shape[0] == 1, 'Sparse Memory Propagation runs with batch size 1 (no flip_aug)'
         T = memory_key.shape[-1] // self.HW
         scales = smp_levels(self.H, self.W, self.smp_budget)
@@ -188,9 +150,9 @@ class MemoryManager:
         q_key, q_sel = query_key.view(1, -1, h, w), selection.view(1, -1, h, w)
 
         # 1) low-resolution propagation: dense matching on the coarsest grid
-        affinity_0 = get_affinity(self._down_memory(memory_key, T, s0), self._down_memory(shrinkage, T, s0),
+        affinity_0 = get_affinity(down_memory(memory_key, T, s0, 'k'), down_memory(shrinkage, T, s0, 's'),
                                   self._down(q_key, s0).flatten(2), self._down(q_sel, s0).flatten(2))
-        readout = self._readout(affinity_0, self._down_memory(msk_value, T, s0))
+        readout = self._readout(affinity_0, down_memory(msk_value, T, s0, 'v'))
         readout = readout.view(*readout.shape[:-1], -(-h // s0), -(-w // s0))
 
         for s_prev, s in zip(scales, scales[1:]):
@@ -205,7 +167,7 @@ class MemoryManager:
             if idx.numel() == 0:
                 continue
             key, shr, val = (memory_key, shrinkage, msk_value) if s == 1 else \
-                (self._down_memory(memory_key, T, s), self._down_memory(shrinkage, T, s), self._down_memory(msk_value, T, s))
+                (down_memory(memory_key, T, s, 'k'), down_memory(shrinkage, T, s, 's'), down_memory(msk_value, T, s, 'v'))
             qk, qe = (self._down(q_key, s).flatten(2)[..., idx], self._down(q_sel, s).flatten(2)[..., idx]) if s > 1 else \
                 (query_key[..., idx], selection[..., idx])
             # 3) memory pruning; a single-frame memory bank is small and is not pruned
@@ -213,8 +175,11 @@ class MemoryManager:
                 keep = self._memory_pruning(affinity_0[0], selected, T, s0 // s)
                 key, shr, val = key[..., keep], shr[..., keep], val[..., keep]
             # 4) high-resolution propagation on the selected queries and the kept memory
-            affinity = do_softmax(get_similarity(key, shr, qk, qe), top_k=self.top_k, inplace=True)
-            readout.flatten(-2)[..., idx] = self._readout(affinity, val)
+            # Top-k softmax, then read out from the top-k memory entries only, instead of building
+            # a dense N x Q affinity matrix that is almost all zeros
+            weights, indices = topk_similarity(key, shr, qk, qe, self.top_k)
+            out = topk_readout(weights, indices, val.flatten(1, 2))  # 1 x (num_objects * CV) x Q
+            readout.flatten(-2)[..., idx] = out.view(1, *val.shape[1:3], -1)
         return readout
 
     def _get_mask_by_ids(self, mask: torch.Tensor, obj_ids: List[int]) -> torch.Tensor:
@@ -319,7 +284,7 @@ class MemoryManager:
         for bucket_id, bucket in buckets.items():
             use_smp = (self.smp_enabled and min(self.H, self.W) * 16 >= self.smp_min_short_side
                        and not (self.use_long_term and self.long_mem.engaged(bucket_id)))
-            chunk_queries = False
+            use_topk = False
             if self.use_long_term and self.long_mem.engaged(bucket_id):
                 # Use long-term memory
                 long_mem_size = self.long_mem.size(bucket_id)
@@ -348,26 +313,20 @@ class MemoryManager:
                 # no long-term memory
                 memory_key = self.work_mem.key[bucket_id]
                 shrinkage = self.work_mem.shrinkage[bucket_id]
-                chunk_queries = (not use_smp and not self.use_long_term and
-                                 self._query_chunk(memory_key.shape[-1], query_key.shape[-1],
-                                                   query_key.device, memory_key.dtype) < query_key.shape[-1])
-                if not use_smp and not chunk_queries:
-                    try:
-                        similarity = get_similarity(memory_key, shrinkage, query_key, selection, uncert_mask=uncert_mask)
-                        if self.use_long_term:
-                            affinity, usage = do_softmax(similarity,
-                                                        top_k=self.top_k,
-                                                        inplace=True,
-                                                        return_usage=True)
-                            self.work_mem.update_bucket_usage(bucket_id, usage)
-                        else:
-                            affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
-                    except torch.OutOfMemoryError:
-                        # the estimate was optimistic: fall back to the chunked readout
-                        if self.use_long_term:
-                            raise
-                        similarity = affinity = None
-                        chunk_queries = True
+                # dense matching without long-term memory: keep only the top-k of each query
+                use_topk = not use_smp and not self.use_long_term and uncert_mask is None
+                if use_topk:
+                    weights, indices = topk_similarity(memory_key, shrinkage, query_key, selection, self.top_k)
+                elif not use_smp:
+                    similarity = get_similarity(memory_key, shrinkage, query_key, selection, uncert_mask=uncert_mask)
+                    if self.use_long_term:
+                        affinity, usage = do_softmax(similarity,
+                                                    top_k=self.top_k,
+                                                    inplace=True,
+                                                    return_usage=True)
+                        self.work_mem.update_bucket_usage(bucket_id, usage)
+                    else:
+                        affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
 
             if self.chunk_size < 1:
                 object_chunks = [bucket]
@@ -380,14 +339,13 @@ class MemoryManager:
                 this_sensory = self._get_sensory_by_ids(objects)
                 this_last_mask = self._get_mask_by_ids(last_mask, objects)
                 this_msk_value = self._get_visual_values_by_ids(objects)  # (1/2)*num_objects*C*N
-                if chunk_queries:
-                    visual_readout = self._chunked_dense_readout(
-                        memory_key, shrinkage, query_key, selection, uncert_mask,
-                        this_msk_value).view(bs, len(objects), self.CV, h, w)
-                elif use_smp:
+                if use_smp:
                     visual_readout = self._sparse_memory_propagation(
                         this_msk_value, memory_key, shrinkage, query_key, selection, pix_feat, last_pix_feat,
-                        last_pred_mask, last_msk_value, network, h, w)
+                        last_pred_mask, last_msk_value, network, h, w, objects)
+                elif use_topk and not (self.use_long_term and self.long_mem.engaged(bucket_id)):
+                    visual_readout = topk_readout(weights, indices, this_msk_value.flatten(1, 2)).view(
+                        bs, len(objects), self.CV, h, w)
                 else:
                     visual_readout = self._readout(affinity,
                                                    this_msk_value, uncert_mask).view(bs, len(objects), self.CV, h, w)
