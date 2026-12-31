@@ -32,6 +32,13 @@ STATE_TEXT = {
 }
 
 
+WAITING_TEXT = {  # Why a machine takes nothing now
+    "machine": "has a problem",
+    "hours": "outside its hours",
+    "in_use": "somebody is using it",
+}
+
+
 class FolderReader(QObject):
     """Reads the shared folder in another thread, since a network folder may take long to answer."""
     done = Signal(object)  # (jobs, workers, paused), or the exception
@@ -191,13 +198,21 @@ class SharedQueueDialog(QDialog):
         rendering = {job.status.get("worker") for job in self.jobs if job.state == "running"}
         if working:
             lines.append("Render machines: " + ", ".join(
-                f"{w.get('name')} ({'rendering' if w['id'] in rendering else 'free'})" for w in working))
+                f"{w.get('name')} ({'rendering' if w['id'] in rendering else self._waiting_text(w) or 'free'})"
+                for w in working))
+            lines += [f"{w.get('name')}: {w['waiting'].get('message')}" for w in working
+                      if self._waiting_text(w) and w["waiting"].get("reason") == "machine"]
         else:
             lines.append("No render machine is running. The clips will wait for one.")
         quiet = [str(w.get("name")) for w in workers if w.get("state") != "stopped" and w not in working]
         if quiet:
             lines.append("Not answering: " + ", ".join(quiet))
         self.summary.setText("\n".join(lines))
+
+    @staticmethod
+    def _waiting_text(worker):
+        waiting = worker.get("waiting")  # older render machines do not have it
+        return WAITING_TEXT.get(waiting.get("reason"), "waiting") if isinstance(waiting, dict) else ""
 
     def _details(self, job, working):
         status = job.status

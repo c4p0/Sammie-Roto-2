@@ -358,7 +358,11 @@ class QueueStatusDialog(QDialog):
         self.last_status = status
         clips = status["clips"]
         finished = sum(clip["status"] == "completed" for clip in clips)
-        text = f"{'Rendering' if status['running'] else 'Not running'}: {finished} of {len(clips)} clips finished."
+        waiting = status.get("waiting")  # older versions of the queue do not have it
+        state = "Not running" if not status["running"] else "Waiting" if waiting else "Rendering"
+        text = f"{state}: {finished} of {len(clips)} clips finished."
+        if waiting:
+            text += f"\n{waiting['message']}"
         if not status["running"] and status["state"] in ("failed", "interrupted") and status["message"]:
             text += f"\n{status['message']}"
         self.summary.setText(text)

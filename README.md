@@ -99,7 +99,7 @@ The **Queue** menu sends projects to [RotoRenderQueue](https://github.com/c4p0/R
 
 - **Add to Queue** saves the current project, with its points and settings, in the input folder of the queue.
 - **Start Queue** renders the projects in the background, even if you close Sammie-Roto. The clips that are already finished are skipped.
-- **Queue Status** shows how each clip is going, and lets you stop the queue or open the output folder.
+- **Queue Status** shows how each clip is going, or why the queue is waiting, and lets you stop the queue or open the output folder.
 
 Rendering on the same computer needs Linux. On any system, **Queue Settings** can also send the projects to a shared folder, where one or more [render machines](https://github.com/c4p0/RotoRenderQueue#several-computers) take them. **Queue Status** then shows the clips of all the stations.
 
